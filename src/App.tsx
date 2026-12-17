@@ -317,6 +317,43 @@ export const KNOWN_DELETED_EMPLOYEE_IDS: string[] = [
   'emp_wh_1', 'emp_wh_2', 'emp_wh_3', 'emp_wh_4',
 ];
 
+export const KNOWN_DELETED_LEAVE_IDS: string[] = [
+  'leave_01', 'leave_02', 'leave_03', 'leave_04', 'leave_05', 'leave_06', 'leave_07',
+];
+
+export const KNOWN_DELETED_TRANSFER_IDS: string[] = [
+  'tr_01', 'tr_02',
+];
+
+const DEMO_EMPLOYEE_ID_REGEX = /^emp_(cf|cl|gas|off|wh)/i;
+const DEMO_ACTOR_NAMES_REGEX = /Long Vichet|Tieng Vathana|Mao Sinet|Keo Sovann|Heng Rathana|Sun Thida|Nuon Visal|Keo Sokha|Kong Vannak|ឡុង វិចិត្រ|ទៀង វឌ្ឍនា|ម៉ៅ ស៊ីណែត|កែវ សុខា|គង់ វណ្ណៈ/i;
+
+function isDemoLeave(l: LeaveRequest | null | undefined): boolean {
+  if (!l || !l.id) return true;
+  if (KNOWN_DELETED_LEAVE_IDS.includes(l.id)) return true;
+  if (l.employeeId && DEMO_EMPLOYEE_ID_REGEX.test(l.employeeId)) return true;
+  return false;
+}
+
+function isDemoTransfer(t: BranchTransferRecord | null | undefined): boolean {
+  if (!t || !t.id) return true;
+  if (KNOWN_DELETED_TRANSFER_IDS.includes(t.id)) return true;
+  if (t.employeeId && DEMO_EMPLOYEE_ID_REGEX.test(t.employeeId)) return true;
+  if (t.fromBranchId && KNOWN_DELETED_BRANCH_IDS.includes(t.fromBranchId)) return true;
+  if (t.toBranchId && KNOWN_DELETED_BRANCH_IDS.includes(t.toBranchId)) return true;
+  return false;
+}
+
+function isDemoAlert(a: ActionAlertItem | null | undefined): boolean {
+  if (!a || !a.id) return true;
+  if (a.leaveRequestId && KNOWN_DELETED_LEAVE_IDS.includes(a.leaveRequestId)) return true;
+  if (KNOWN_DELETED_LEAVE_IDS.some((id) => a.id.includes(id))) return true;
+  if (a.branchId && KNOWN_DELETED_BRANCH_IDS.includes(a.branchId)) return true;
+  const text = `${a.actorName || ''} ${a.detailEn || ''} ${a.detailKh || ''}`;
+  if (DEMO_ACTOR_NAMES_REGEX.test(text)) return true;
+  return false;
+}
+
 /**
  * Deduplicate employees within the same branch and filter out any tombstoned/deleted employees.
  * When duplicates exist (e.g. duplicate accounts with placeholder vs real photo):
@@ -505,7 +542,7 @@ export default function App() {
   // Tombstone Deletion Tracking: ensures deleted leaves stay deleted and never resurrect
   const [deletedLeaveIds, setDeletedLeaveIds] = useState<Set<string>>(() => {
     const saved = safeGetJson<string[]>('attend_deleted_leave_ids', []);
-    return new Set(Array.isArray(saved) ? saved : []);
+    return new Set([...(Array.isArray(saved) ? saved : []), ...KNOWN_DELETED_LEAVE_IDS]);
   });
 
   // Persistent Core Data
@@ -538,12 +575,22 @@ export default function App() {
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>(() => {
     const saved = safeGetJson('attend_leaves', INITIAL_LEAVE_REQUESTS);
     const tombstoneArr = safeGetJson<string[]>('attend_deleted_leave_ids', []);
-    const tombstones = new Set(Array.isArray(tombstoneArr) ? tombstoneArr : []);
-    return (Array.isArray(saved) ? saved : []).filter((l: LeaveRequest) => !tombstones.has(l.id));
+    const tombstones = new Set([
+      ...(Array.isArray(tombstoneArr) ? tombstoneArr : []),
+      ...KNOWN_DELETED_LEAVE_IDS,
+    ]);
+    const cleaned = (Array.isArray(saved) ? saved : []).filter(
+      (l: LeaveRequest) => !tombstones.has(l.id) && !isDemoLeave(l)
+    );
+    try { safeSetJson('attend_leaves', JSON.stringify(cleaned)); } catch (_) {}
+    return cleaned;
   });
 
   const [transferRecords, setTransferRecords] = useState<BranchTransferRecord[]>(() => {
-    return safeGetJson('attend_transfers', INITIAL_TRANSFER_RECORDS);
+    const saved = safeGetJson('attend_transfers', INITIAL_TRANSFER_RECORDS);
+    const cleaned = (Array.isArray(saved) ? saved : []).filter((t: BranchTransferRecord) => !isDemoTransfer(t));
+    try { safeSetJson('attend_transfers', JSON.stringify(cleaned)); } catch (_) {}
+    return cleaned;
   });
 
   const [branchTypes, setBranchTypes] = useState<BranchTypeConfig[]>(() => {
@@ -586,13 +633,16 @@ export default function App() {
 
   const [actionAlerts, setActionAlerts] = useState<ActionAlertItem[]>(() => {
     const saved = safeGetJson('attend_staff_alerts', []);
+    const list = (Array.isArray(saved) ? saved : []).filter((a: ActionAlertItem) => !isDemoAlert(a));
     try {
       const clearedAt = Number(localStorage.getItem('attend_alerts_cleared_at') || 0);
-      if (clearedAt > 0 && Array.isArray(saved)) {
-        return saved.filter((a: ActionAlertItem) => (a.rawTimestamp || 0) > clearedAt);
-      }
+      const cleaned = clearedAt > 0
+        ? list.filter((a: ActionAlertItem) => (a.rawTimestamp || 0) > clearedAt)
+        : list;
+      safeSetJson('attend_staff_alerts', JSON.stringify(cleaned));
+      return cleaned;
     } catch {}
-    return Array.isArray(saved) ? saved : [];
+    return list;
   });
 
   // Staff Device Reminder Alert State (rings phone/device for Check-In / Check-Out)
@@ -968,6 +1018,7 @@ export default function App() {
 
         const leaveTombstones = new Set([
           ...safeGetJson<string[]>('attend_deleted_leave_ids', []),
+          ...KNOWN_DELETED_LEAVE_IDS,
           ...(Array.isArray((suState as any)?.deletedLeaveIds) ? (suState as any).deletedLeaveIds : []),
         ]);
 
@@ -1033,14 +1084,15 @@ export default function App() {
         }
 
         if (bestLeaves.length > 0) {
-          const validLeaves = bestLeaves.filter((l: LeaveRequest) => !leaveTombstones.has(l.id));
+          const validLeaves = bestLeaves.filter((l: LeaveRequest) => !leaveTombstones.has(l.id) && !isDemoLeave(l));
           setLeaveRequests(validLeaves);
           safeSetJson('attend_leaves', JSON.stringify(validLeaves));
         }
 
         if (bestTransfers.length > 0) {
-          setTransferRecords(bestTransfers);
-          safeSetJson('attend_transfers', JSON.stringify(bestTransfers));
+          const validTransfers = bestTransfers.filter((t: BranchTransferRecord) => !isDemoTransfer(t));
+          setTransferRecords(validTransfers);
+          safeSetJson('attend_transfers', JSON.stringify(validTransfers));
         }
 
         if (bestBranchTypes.length > 0) {
@@ -1087,11 +1139,12 @@ export default function App() {
         }
 
         if (bestAlerts.length > 0) {
-          const freshAlerts = bestAlerts.filter((a: any) => (a.rawTimestamp || 0) > effectiveClearedAt);
+          const freshAlerts = bestAlerts.filter((a: any) => !isDemoAlert(a) && (a.rawTimestamp || 0) > effectiveClearedAt);
           setActionAlerts((prev) => {
-            const prevIds = new Set(prev.map((a) => a.id));
+            const cleanPrev = prev.filter((a) => !isDemoAlert(a));
+            const prevIds = new Set(cleanPrev.map((a) => a.id));
             const newIncoming = freshAlerts.filter((a: any) => !prevIds.has(a.id));
-            const merged = [...newIncoming, ...prev].filter((a: any) => (a.rawTimestamp || 0) > effectiveClearedAt);
+            const merged = [...newIncoming, ...cleanPrev].filter((a: any) => (a.rawTimestamp || 0) > effectiveClearedAt);
             merged.sort((a, b) => (b.rawTimestamp || 0) - (a.rawTimestamp || 0));
             return merged.slice(0, 50);
           });
@@ -1153,12 +1206,14 @@ export default function App() {
             safeSetJson('attend_records', JSON.stringify(s.attendanceRecords));
           }
           if (Array.isArray(s.leaveRequests)) {
-            setLeaveRequests(s.leaveRequests);
-            safeSetJson('attend_leaves', JSON.stringify(s.leaveRequests));
+            const validLeaves = s.leaveRequests.filter((l: LeaveRequest) => !isDemoLeave(l));
+            setLeaveRequests(validLeaves);
+            safeSetJson('attend_leaves', JSON.stringify(validLeaves));
           }
           if (Array.isArray(s.transferRecords)) {
-            setTransferRecords(s.transferRecords);
-            safeSetJson('attend_transfers', JSON.stringify(s.transferRecords));
+            const validTransfers = s.transferRecords.filter((t: BranchTransferRecord) => !isDemoTransfer(t));
+            setTransferRecords(validTransfers);
+            safeSetJson('attend_transfers', JSON.stringify(validTransfers));
           }
           if (s.branding) {
             setBranding(s.branding);
@@ -2077,7 +2132,7 @@ export default function App() {
             setActionAlerts((prev) => {
               const prevIds = new Set(prev.map((a) => a.id));
               const newAlerts = tursoState.staffAlerts.filter(
-                (a: any) => !prevIds.has(a.id) && (a.rawTimestamp || 0) > clearedTime
+                (a: any) => !isDemoAlert(a) && !prevIds.has(a.id) && (a.rawTimestamp || 0) > clearedTime
               );
               if (newAlerts.length === 0) return prev;
               const merged = [...newAlerts, ...prev];

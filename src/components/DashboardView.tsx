@@ -121,7 +121,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   ) || branches[0];
 
   // Category filter state (all, club, warehouse, cafe, office)
-  const [selectedTypeFilter, setSelectedTypeFilter] = useState<'all' | 'club' | 'warehouse' | 'cafe' | 'office'>('all');
+  const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('all');
   
   // Emergency Roll Call Modal State
   const [showEmergencyRollCall, setShowEmergencyRollCall] = useState<boolean>(false);
@@ -745,12 +745,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <h2 className="text-2xl sm:text-3xl font-black tracking-tight">
-            {lang === 'km' ? 'ផ្ទាំងគ្រប់គ្រងវត្តមាន ៧ សាខា (AMS)' : 'Multi-Branch Presence & Operations Dashboard'}
+            {lang === 'km'
+              ? `ផ្ទាំងគ្រប់គ្រងវត្តមាន ${toKhmerNumeral(branches.length)} សាខា (AMS)`
+              : 'Multi-Branch Presence & Operations Dashboard'}
           </h2>
           <p className="text-xs sm:text-sm text-indigo-100">
             {lang === 'km'
               ? 'ត្រួតពិនិត្យវត្តមានបុគ្គលិកតាមអនឡាញតាមរយៈ QR Code និងទីតាំង GPS Geofencing ជំនួសម៉ាស៊ីនស្កេនមេដៃ'
-              : 'Real-time GPS geofenced attendance tracking across 2 Nightclubs, 1 Warehouse, 3 Cafes, and HQ Office.'}
+              : `Real-time GPS geofenced attendance tracking across ${branches.length} active branch${branches.length === 1 ? '' : 'es'}.`}
           </p>
         </div>
 
@@ -887,7 +889,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span className="text-xs text-slate-400 font-medium">{lang === 'km' ? 'នាក់' : 'pax'}</span>
               </div>
               <p className="text-xs text-indigo-600 font-medium font-hanuman">
-                {lang === 'km' ? 'ក្លិប & ឃ្លាំង OT' : 'Clubs & Logistics OT'}
+                {lang === 'km' ? 'ម៉ោងបន្ថែម (OT)' : 'Overtime Hours'}
               </p>
             </div>
 
@@ -1065,48 +1067,46 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* 7 Branches Archetype Filter & Status Cards Grid */}
+      {/* Branches Archetype Filter & Status Cards Grid */}
       <div className="space-y-4">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 px-1">
           <div className="flex items-center space-x-2">
             <Building2 className="w-5 h-5 text-indigo-600" />
             <h3 className="text-base font-bold text-slate-800">
-              {lang === 'km' ? 'ស្ថានភាពវត្តមានតាមសាខានីមួយៗ (៧ សាខា)' : 'Live Presence Status Across 7 Branches'}
+              {lang === 'km'
+                ? `ស្ថានភាពវត្តមានតាមសាខានីមួយៗ (${toKhmerNumeral(branches.length)} សាខា)`
+                : `Live Presence Status Across ${branches.length} Branch${branches.length === 1 ? '' : 'es'}`}
             </h3>
           </div>
 
-          {/* Archetype Filter Tabs */}
-          <div className="flex items-center space-x-1 bg-slate-200/70 p-1 rounded-xl text-xs font-semibold">
+          {/* Archetype Filter Tabs (Dynamic from active branches) */}
+          <div className="flex flex-wrap items-center gap-1 bg-slate-200/70 p-1 rounded-xl text-xs font-semibold">
             <button
               onClick={() => setSelectedTypeFilter('all')}
               className={`px-3 py-1 rounded-lg transition ${selectedTypeFilter === 'all' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
             >
-              {lang === 'km' ? 'ទាំងអស់ (៧)' : 'All (7)'}
+              {lang === 'km' ? `ទាំងអស់ (${toKhmerNumeral(branches.length)})` : `All (${branches.length})`}
             </button>
-            <button
-              onClick={() => setSelectedTypeFilter('club')}
-              className={`px-2.5 py-1 rounded-lg transition ${selectedTypeFilter === 'club' ? 'bg-white text-purple-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >
-              🍸 {lang === 'km' ? 'ក្លិប (២)' : 'Clubs (2)'}
-            </button>
-            <button
-              onClick={() => setSelectedTypeFilter('warehouse')}
-              className={`px-2.5 py-1 rounded-lg transition ${selectedTypeFilter === 'warehouse' ? 'bg-white text-amber-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >
-              📦 {lang === 'km' ? 'ឃ្លាំង (១)' : 'Warehouse'}
-            </button>
-            <button
-              onClick={() => setSelectedTypeFilter('cafe')}
-              className={`px-2.5 py-1 rounded-lg transition ${selectedTypeFilter === 'cafe' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >
-              ☕ {lang === 'km' ? 'កាហ្វេ (៣)' : 'Cafes (3)'}
-            </button>
-            <button
-              onClick={() => setSelectedTypeFilter('office')}
-              className={`px-2.5 py-1 rounded-lg transition ${selectedTypeFilter === 'office' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
-            >
-              🏢 {lang === 'km' ? 'HQ' : 'HQ Office'}
-            </button>
+            {Array.from(new Set(branches.map((b) => b.type).filter(Boolean))).map((bType) => {
+              const count = branches.filter((b) => b.type === bType).length;
+              const labelMap: Record<string, { icon: string; km: string; en: string; activeClass: string }> = {
+                club: { icon: '🍸', km: 'ក្លិប', en: 'Clubs', activeClass: 'text-purple-700' },
+                warehouse: { icon: '📦', km: 'ឃ្លាំង', en: 'Warehouse', activeClass: 'text-amber-700' },
+                cafe: { icon: '☕', km: 'កាហ្វេ', en: 'Cafes', activeClass: 'text-emerald-700' },
+                office: { icon: '🏢', km: 'ការិយាល័យ', en: 'Office', activeClass: 'text-indigo-700' },
+                gas_station: { icon: '⛽', km: 'ស្ថានីយ៍ប្រេង', en: 'Gas Station', activeClass: 'text-orange-700' },
+              };
+              const meta = labelMap[bType] || { icon: '🏢', km: bType, en: bType, activeClass: 'text-indigo-700' };
+              return (
+                <button
+                  key={bType}
+                  onClick={() => setSelectedTypeFilter(bType)}
+                  className={`px-2.5 py-1 rounded-lg transition ${selectedTypeFilter === bType ? `bg-white ${meta.activeClass} shadow-sm` : 'text-slate-600 hover:text-slate-900'}`}
+                >
+                  {meta.icon} {lang === 'km' ? `${meta.km} (${toKhmerNumeral(count)})` : `${meta.en} (${count})`}
+                </button>
+              );
+            })}
           </div>
         </div>
 
