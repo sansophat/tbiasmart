@@ -63,6 +63,7 @@ import { doesRecordMatchEmployee } from '../utils/attendanceSyncManager';
 import { detectClientIp, isIpInBranchWhitelist } from '../utils/networkUtils';
 import { compressImageFile } from '../utils/imageCompressor';
 import { determineAttendancePunchStatus } from '../utils/rosterUtils';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface QrAttendanceViewProps {
   branches: Branch[];
@@ -889,7 +890,7 @@ export const QrAttendanceView: React.FC<QrAttendanceViewProps> = ({
           isWithinGeofence: (withinRadius || !isStrict) && !isWeakGpsException,
           accuracyMeters: safeGeo.accuracy || 5,
           method: isWeakGpsException ? 'weak_gps_exception' : (isWifiMethod ? 'wifi_network' : method),
-          selfieUrl: photoUrl || emp.avatar,
+          selfieUrl: photoUrl || undefined,
           status: status,
           deviceId: currentDevice.deviceId,
           deviceName: currentDevice.deviceName,
@@ -1756,8 +1757,13 @@ export const QrAttendanceView: React.FC<QrAttendanceViewProps> = ({
             <div className="bg-slate-50 border border-slate-200/90 rounded-2xl p-4 sm:p-5 text-left space-y-3.5 shadow-sm">
               <div className="flex items-center space-x-3.5 pb-3 border-b border-slate-200/80">
                 <img
-                  src={scanSuccessModalRecord.employeeAvatar}
+                  src={resolveAvatar(
+                    employees.find((e) => e.id === scanSuccessModalRecord.employeeId || e.code === scanSuccessModalRecord.employeeCode)?.avatar,
+                    scanSuccessModalRecord.employeeAvatar,
+                    scanSuccessModalRecord.employeeNameEn || scanSuccessModalRecord.employeeNameKh || 'Staff'
+                  )}
                   alt={scanSuccessModalRecord.employeeNameEn}
+                  onError={(e) => handleAvatarError(e, scanSuccessModalRecord.employeeNameEn || scanSuccessModalRecord.employeeNameKh || 'Staff')}
                   className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl object-cover border-2 border-white shadow-md ring-2 ring-indigo-100 shrink-0"
                 />
                 <div className="min-w-0 flex-1">
@@ -2714,8 +2720,13 @@ export const QrAttendanceView: React.FC<QrAttendanceViewProps> = ({
               <div className="space-y-3 text-xs">
                 <div className="flex items-center space-x-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
                   <img
-                    src={lastSuccessRecord.employeeAvatar}
+                    src={resolveAvatar(
+                      employees.find((e) => e.id === lastSuccessRecord.employeeId || e.code === lastSuccessRecord.employeeCode)?.avatar,
+                      lastSuccessRecord.employeeAvatar,
+                      lastSuccessRecord.employeeNameEn || lastSuccessRecord.employeeNameKh || 'Staff'
+                    )}
                     alt={lastSuccessRecord.employeeNameEn}
+                    onError={(e) => handleAvatarError(e, lastSuccessRecord.employeeNameEn || lastSuccessRecord.employeeNameKh || 'Staff')}
                     className="w-12 h-12 rounded-xl object-cover border border-slate-200 shadow-sm"
                   />
                   <div>
@@ -2793,8 +2804,13 @@ export const QrAttendanceView: React.FC<QrAttendanceViewProps> = ({
                 >
                   <div className="flex items-center space-x-2.5">
                     <img
-                      src={rec.employeeAvatar}
+                      src={resolveAvatar(
+                        employees.find((e) => e.id === rec.employeeId || e.code === rec.employeeCode)?.avatar,
+                        rec.employeeAvatar,
+                        rec.employeeNameEn || rec.employeeNameKh || 'Staff'
+                      )}
                       alt={rec.employeeNameEn}
+                      onError={(e) => handleAvatarError(e, rec.employeeNameEn || rec.employeeNameKh || 'Staff')}
                       className="w-9 h-9 rounded-xl object-cover border border-slate-200 shadow-sm"
                     />
                     <div>

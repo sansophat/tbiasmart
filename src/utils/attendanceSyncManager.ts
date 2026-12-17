@@ -1,8 +1,6 @@
 import { AttendanceRecord, Employee } from '../types';
 import { supabase, saveAttendancePunchToSupabase, withTimeout, requestEmployeesFromPeers } from './supabaseSync';
 import { saveAttendancePunchToTurso, fetchTursoEmployees, turso } from './tursoSync';
-import { saveAttendanceRecordToCloud } from './firebaseSync';
-import { mergeDatasets } from './backupRestoreUtils';
 
 const UNSYNCED_PUNCHES_KEY = 'attend_unsynced_punches';
 
@@ -171,9 +169,6 @@ export async function syncPendingPunches(): Promise<{ synced: number; failed: nu
       // 2. Supabase Postgres & instant Realtime broadcast (delivers immediately to Admin!)
       const sbOk = await saveAttendancePunchToSupabase(record).catch(() => false);
 
-      // 3. Firebase Cloud Firestore
-      saveAttendanceRecordToCloud(record).catch(() => {});
-
       if (tursoOk || sbOk) {
         markPunchAsSynced(record.id);
         synced++;
@@ -214,25 +209,27 @@ export async function fetchComprehensiveAttendance(limitCount: number = 500): Pr
     console.warn('[SyncManager] Turso attendance fetch warning:', err);
   }
 
-  try {
-    // 2. Fetch from Supabase attendance_records table with 3.5s timeout
-    const punchPromise = supabase
-      .from('attendance_records')
-      .select('record, created_at')
-      .order('created_at', { ascending: false })
-      .limit(limitCount) as unknown as Promise<{ data: any; error: any }>;
+  // 2. Only fallback to Supabase if Turso failed or returned 0 rows
+  if (recordsMap.size === 0) {
+    try {
+      const punchPromise = supabase
+        .from('attendance_records')
+        .select('record, created_at')
+        .order('created_at', { ascending: false })
+        .limit(limitCount) as unknown as Promise<{ data: any; error: any }>;
 
-    const { data: punchRows, error } = await withTimeout(punchPromise, 3500, { data: null, error: null });
+      const { data: punchRows, error } = await withTimeout(punchPromise, 3500, { data: null, error: null });
 
-    if (!error && Array.isArray(punchRows)) {
-      punchRows.forEach((row: any) => {
-        if (row?.record && row.record.id && !recordsMap.has(row.record.id)) {
-          recordsMap.set(row.record.id, row.record);
-        }
-      });
+      if (!error && Array.isArray(punchRows)) {
+        punchRows.forEach((row: any) => {
+          if (row?.record && row.record.id && !recordsMap.has(row.record.id)) {
+            recordsMap.set(row.record.id, row.record);
+          }
+        });
+      }
+    } catch (e) {
+      console.warn('[SyncManager] Supabase fetch warning:', e);
     }
-  } catch (e) {
-    console.warn('[SyncManager] Supabase fetch warning:', e);
   }
 
   return Array.from(recordsMap.values());
@@ -293,27 +290,37 @@ export async function fetchComprehensiveEmployees(): Promise<Employee[]> {
  */
 export function startAttendanceSyncService(
   onRecordsReceived: (newRecords: AttendanceRecord[]) => void,
-  onEmployeesReceived?: (newEmployees: Employee[]) => void
+  onEmployeesReceived?: (newEmployees: Employee[]) => void,
+  options?: { isEmployee?: boolean | (() => boolean) }
 ): () => void {
   let isRunning = true;
   let isSyncing = false;
   let cycleCount = 0;
+  let lastFocusRun = 0;
+
+  const checkIsEmployee = () =>
+    typeof options?.isEmployee === 'function' ? options.isEmployee() : Boolean(options?.isEmployee);
 
   const runSync = async () => {
     if (!isRunning || isSyncing) return;
     isSyncing = true;
 
     try {
-      // 1. Flush any pending mobile punches (broadcasts directly to Admin!)
+      // 1. Always flush any pending mobile outbox punches
       await syncPendingPunches();
 
-      // 2. Fetch fresh records from Supabase / Turso (keep compact 25 limit for background sync)
+      // For staff phones, rely on Supabase Realtime WebSocket instead of polling heavy lists
+      if (checkIsEmployee()) {
+        return;
+      }
+
+      // 2. Fetch fresh records from Turso (keep compact 25 limit for background sync)
       const records = await fetchComprehensiveAttendance(25);
       if (records.length > 0 && isRunning) {
         onRecordsReceived(records);
       }
 
-      // 3. Periodically sync employees every ~60s so new staff propagate smoothly
+      // 3. Periodically sync employees every ~90s so new staff propagate smoothly
       cycleCount++;
       if (onEmployeesReceived && cycleCount % 2 === 0) {
         const freshEmps = await fetchComprehensiveEmployees();
@@ -328,19 +335,27 @@ export function startAttendanceSyncService(
     }
   };
 
-  const intervalId = setInterval(runSync, 30000);
+  const intervalId = setInterval(runSync, 45000);
 
-  const handleOnlineOrFocus = () => {
+  const handleOnline = () => {
     runSync();
   };
 
-  window.addEventListener('online', handleOnlineOrFocus);
-  window.addEventListener('focus', handleOnlineOrFocus);
+  const handleFocus = () => {
+    if (checkIsEmployee()) return;
+    const now = Date.now();
+    if (now - lastFocusRun < 30000) return;
+    lastFocusRun = now;
+    runSync();
+  };
+
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('focus', handleFocus);
 
   return () => {
     isRunning = false;
     clearInterval(intervalId);
-    window.removeEventListener('online', handleOnlineOrFocus);
-    window.removeEventListener('focus', handleOnlineOrFocus);
+    window.removeEventListener('online', handleOnline);
+    window.removeEventListener('focus', handleFocus);
   };
 }

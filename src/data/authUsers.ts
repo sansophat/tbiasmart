@@ -7,7 +7,7 @@ export const DEFAULT_AUTH_USER: AuthUser = {
   role: 'admin',
   nameKh: 'សាន្ត សុផាត',
   nameEn: 'San Sophat',
-  avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&auto=format&fit=crop&q=80',
+  avatar: '',
   employeeId: 'emp_1790150117850',
   employeeCode: 'EMP-001',
   branchId: 'br_main_hq',

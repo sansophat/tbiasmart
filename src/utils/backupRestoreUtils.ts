@@ -197,7 +197,7 @@ export function validateAndParseBackupJSON(jsonString: string): {
           role: 'admin',
           nameKh: adminEmp.nameKh,
           nameEn: adminEmp.nameEn,
-          avatar: adminEmp.avatar || 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&auto=format&fit=crop&q=80',
+          avatar: adminEmp.avatar || '',
           employeeId: adminEmp.id,
           employeeCode: adminEmp.code,
           branchId: adminEmp.branchId,

@@ -71,24 +71,11 @@ import { updateDynamicAppBranding } from './utils/pwaBrandUtils';
 import { applyKhmerTypography } from './utils/typographyUtils';
 import { realtimeService } from './utils/realtimeService';
 import { mergeDatasets } from './utils/backupRestoreUtils';
+import { isRealCustomAvatar } from './utils/avatarUtils';
 import { playAlertChime, playReminderRingtone, triggerBrowserReminderNotification } from './utils/soundUtils';
 import { validatePunchAllowance, isEmployeeDayOff } from './utils/dayOffUtils';
 import { ActionAlertItem } from './components/RealtimeActionAlertCenter';
 import { Cloud, Loader2 } from 'lucide-react';
-import { 
-  subscribeToCloudDatabase, 
-  syncStateToCloudDatabase, 
-  syncStateToCloudImmediate,
-  subscribeCloudConnectionStatus,
-  testFirestoreConnection,
-  getCloudDatabaseState,
-  sanitizeForFirestore,
-  saveAttendanceRecordToCloud,
-  saveEmployeeToCloud,
-  saveLeaveRequestToCloud,
-  saveStaffAlertToCloud,
-  CloudSystemState 
-} from './utils/firebaseSync';
 import {
   fetchInitialSupabaseData,
   saveAttendancePunchToSupabase,
@@ -103,6 +90,7 @@ import {
 } from './utils/supabaseSync';
 import {
   fetchInitialTursoData,
+  fetchRecentTursoUpdates,
   saveEmployeeToTurso,
   deleteEmployeeFromTurso,
   saveAttendancePunchToTurso,
@@ -121,6 +109,21 @@ import {
   fetchComprehensiveAttendance,
   startAttendanceSyncService,
 } from './utils/attendanceSyncManager';
+
+function sanitizeForFirestore<T>(obj: T): T {
+  if (obj === undefined) return null as any;
+  if (obj === null || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    return obj.map((item) => (item === undefined ? null : sanitizeForFirestore(item))) as any;
+  }
+  const result: Record<string, any> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) result[key] = sanitizeForFirestore(value);
+  }
+  return result as T;
+}
+
+const loadFirebaseSync = () => import('./utils/firebaseSync');
 
 const DEFAULT_STARTER_BRANCH: Branch = {
   id: 'br_main_hq',
@@ -247,11 +250,24 @@ function safeSetJson(key: string, value: any, immediate = false): boolean {
         return true;
       }
 
-      // 3. If saving employees, strip massive data-urls if quota is exceeded
+      // 3. If saving employees, strip massive data-urls if quota is exceeded (preserve current user's photo)
       if (key === 'attend_employees' && Array.isArray(parsed)) {
+        let authEmpId = '';
+        let authEmpCode = '';
+        try {
+          const rawAuth = localStorage.getItem('attend_auth_user');
+          if (rawAuth) {
+            const parsedAuth = JSON.parse(rawAuth);
+            authEmpId = parsedAuth?.employeeId || parsedAuth?.id || '';
+            authEmpCode = (parsedAuth?.employeeCode || '').toLowerCase();
+          }
+        } catch {}
         const compact = parsed.map((e) => {
           if (!e) return e;
-          if (e.avatar && e.avatar.length > 1000 && e.avatar.startsWith('data:')) {
+          const isCurrentAuthUser =
+            (authEmpId && (e.id === authEmpId || `user_${e.id}` === authEmpId)) ||
+            (authEmpCode && e.code && e.code.toLowerCase() === authEmpCode);
+          if (!isCurrentAuthUser && e.avatar && e.avatar.length > 1000 && e.avatar.startsWith('data:')) {
             return { ...e, avatar: undefined };
           }
           return e;
@@ -359,6 +375,59 @@ export function deduplicateAndFilterEmployees(
   return Array.from(codeMap.values());
 }
 
+/**
+ * Conflict-safe merge for Employee arrays:
+ * - Protects recent local edits (<20s) from being reverted by slower in-flight fetches
+ * - Respects newer updatedAt timestamps
+ * - Never overwrites a real uploaded photo with an empty/demo avatar
+ */
+export function mergeEmployeesSafe(
+  currentList: Employee[],
+  incomingList: Employee[],
+  pendingEdits?: Map<string, number>
+): Employee[] {
+  const map = new Map<string, Employee>();
+  currentList.forEach((e) => {
+    if (e && e.id) map.set(e.id, e);
+  });
+
+  const now = Date.now();
+  incomingList.forEach((inc) => {
+    if (!inc || !inc.id) return;
+    const cur = map.get(inc.id);
+    if (!cur) {
+      map.set(inc.id, inc);
+      return;
+    }
+
+    const editTs = pendingEdits?.get(inc.id) || 0;
+    if (editTs > 0 && now - editTs < 20000 && (inc.updatedAt || 0) <= editTs) {
+      return;
+    }
+
+    if ((cur.updatedAt || 0) > (inc.updatedAt || 0)) {
+      return;
+    }
+
+    if (
+      isRealCustomAvatar(cur.avatar) &&
+      !isRealCustomAvatar(inc.avatar) &&
+      (inc.avatarUpdatedAt || 0) <= (cur.avatarUpdatedAt || 0)
+    ) {
+      map.set(inc.id, {
+        ...inc,
+        avatar: cur.avatar,
+        avatarUpdatedAt: cur.avatarUpdatedAt,
+      });
+      return;
+    }
+
+    map.set(inc.id, inc);
+  });
+
+  return Array.from(map.values());
+}
+
 export default function App() {
 
   // Language State
@@ -379,6 +448,8 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => {
     return safeGetJson<AuthUser | null>('attend_auth_user', null);
   });
+  const currentUserRoleRef = useRef<string | undefined>(currentUser?.role);
+  currentUserRoleRef.current = currentUser?.role;
 
   const [showLoginModal, setShowLoginModal] = useState<boolean>(() => {
     try {
@@ -399,6 +470,9 @@ export default function App() {
   const [connectedPeers, setConnectedPeers] = useState<ConnectedPeer[]>([]);
   const [liveToast, setLiveToast] = useState<{ title: string; message: string; type: 'punch' | 'leave' | 'transfer' | 'system' } | null>(null);
   const isReceivingCloudUpdate = useRef<boolean>(false);
+  const localEmployeeEditTimestampsRef = useRef<Map<string, number>>(new Map());
+  const lastFocusSyncRef = useRef<number>(0);
+  const lastEmpFocusSyncRef = useRef<number>(0);
 
   // Cloud Sync readiness check (if another browser or fresh device has no local cache, show sync overlay and load cloud state first)
   const hasLocalCache = Boolean(localStorage.getItem('attend_branches'));
@@ -406,12 +480,12 @@ export default function App() {
   const isCloudInitializedRef = useRef<boolean>(hasLocalCache);
   const initialMountSkipped = useRef<boolean>(false);
 
-  // Failsafe: Never let loading overlay block the user for more than 500ms under any network condition
+  // Failsafe: Never let loading overlay block the user for more than 1500ms under any network condition
   useEffect(() => {
     const timer = setTimeout(() => {
       setIsCloudSyncLoading(false);
       isCloudInitializedRef.current = true;
-    }, 500);
+    }, 1500);
     return () => clearTimeout(timer);
   }, []);
 
@@ -796,14 +870,14 @@ export default function App() {
 
         let cState: any = null;
         let suState: any = null;
-        // If Turso is unconfigured or empty, fall back to Firestore and Supabase
+        // If Turso is unconfigured or empty, fall back to Supabase first, then Firestore only if still empty
         if (!tState || !tState.branches || tState.branches.length === 0) {
-          const [cloudStateRes, supabaseRes] = await Promise.allSettled([
-            getCloudDatabaseState(),
-            fetchInitialSupabaseData(),
-          ]);
-          cState = cloudStateRes.status === 'fulfilled' ? cloudStateRes.value : null;
-          suState = (supabaseRes.status === 'fulfilled' && supabaseRes.value) ? supabaseRes.value : null;
+          suState = await fetchInitialSupabaseData().catch(() => null);
+          if (!suState || !suState.branches || suState.branches.length === 0) {
+            cState = await loadFirebaseSync()
+              .then((m) => m.getCloudDatabaseState())
+              .catch(() => null);
+          }
         }
 
         if (!isMounted) return;
@@ -910,9 +984,10 @@ export default function App() {
             const tombstones = new Set([
               ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
               ...KNOWN_DELETED_EMPLOYEE_IDS,
+              ...(Array.isArray((tState as any)?.deletedEmployeeIds) ? (tState as any).deletedEmployeeIds : []),
               ...(Array.isArray((suState as any)?.deletedEmployeeIds) ? (suState as any).deletedEmployeeIds : []),
             ]);
-            const merged = mergeDatasets(prev, bestEmployees);
+            const merged = mergeEmployeesSafe(prev, bestEmployees, localEmployeeEditTimestampsRef.current);
             const cleaned = deduplicateAndFilterEmployees(merged, tombstones);
             safeSetJson('attend_employees', JSON.stringify(cleaned));
             return cleaned;
@@ -928,9 +1003,14 @@ export default function App() {
                   (curr.email && e.email && e.email.toLowerCase() === curr.email.toLowerCase())
               );
               if (liveEmp) {
+                const recentEditTs = localEmployeeEditTimestampsRef.current.get(liveEmp.id) || 0;
+                const keepLocalAvatar =
+                  (Date.now() - recentEditTs < 20000 && (liveEmp.updatedAt || 0) <= recentEditTs) ||
+                  (isRealCustomAvatar(curr.avatar) && !isRealCustomAvatar(liveEmp.avatar));
+                const nextAvatar = keepLocalAvatar ? curr.avatar : (liveEmp.avatar || curr.avatar);
                 const updated = {
                   ...curr,
-                  avatar: liveEmp.avatar || curr.avatar,
+                  avatar: nextAvatar,
                   branchId: liveEmp.branchId || curr.branchId,
                   nameKh: liveEmp.nameKh || curr.nameKh,
                   nameEn: liveEmp.nameEn || curr.nameEn,
@@ -1017,39 +1097,6 @@ export default function App() {
           });
         }
 
-        // Auto-heal any store that had missing/empty data
-        if (bestEmployees && bestEmployees.length > 0 && bestBranches && bestBranches.length > 0) {
-          const reconciledPayload = {
-            branches: bestBranches.filter((b: Branch) => !branchTombstones.has(b.id)),
-            employees: bestEmployees,
-            attendanceRecords: bestRecords,
-            leaveRequests: bestLeaves.filter((l: LeaveRequest) => !leaveTombstones.has(l.id)),
-            transferRecords: bestTransfers,
-            branchTypes: bestBranchTypes,
-            branding: bestBranding,
-            rolePermissions: bestRolePerms,
-            systemSettings: bestSettings,
-            adminProfile: bestAdmin,
-            auditLogs: bestAudit,
-            shifts: bestShifts,
-          };
-
-          // Re-sync Turso SQLite Cloud if Turso had 0 emps
-          if (!tState || !Array.isArray(tState.employees) || tState.employees.length === 0) {
-            syncStateToTurso(reconciledPayload);
-          }
-
-          // Re-sync Firestore if Firestore had 0 emps
-          if (!cState || !Array.isArray(cState.employees) || cState.employees.length === 0) {
-            syncStateToCloudImmediate(reconciledPayload);
-          }
-
-          // Re-sync Supabase if Supabase had 0 emps
-          if (!suState || !Array.isArray(suState.employees) || suState.employees.length === 0) {
-            syncStateToSupabase(reconciledPayload);
-          }
-        }
-
         setTimeout(() => {
           isReceivingCloudUpdate.current = false;
         }, 400);
@@ -1070,15 +1117,11 @@ export default function App() {
     };
   }, []);
 
+  const triggerAdminPunchAlertRef = useRef<(record: AttendanceRecord) => void>(() => {});
+
   // Real-time Sync Event Listeners
   useEffect(() => {
-    testFirestoreConnection();
-
-    // Subscribe to Firebase Cloud Firestore connectivity
-    const unsubCloud = subscribeCloudConnectionStatus((status) => {
-      // Keep live sync actively connected
-      setIsLiveSyncConnected(true);
-    });
+    setIsLiveSyncConnected(true);
 
     const unsubConnection = realtimeService.subscribeConnection((connected) => {
       if (connected) {
@@ -1420,42 +1463,31 @@ export default function App() {
           return [payload, ...prev];
         });
       } else if (type === 'UPDATE_EMPLOYEE' && payload) {
+        const incomingEmp: Employee = payload;
         setEmployees((prev) => {
-          const next = prev.map((e) => (e.id === payload.id ? { ...e, ...payload } : e));
+          const next = mergeEmployeesSafe(prev, [incomingEmp], localEmployeeEditTimestampsRef.current);
           safeSetJson('attend_employees', JSON.stringify(next));
           return next;
         });
-        if (payload.avatar) {
-          setAttendanceRecords((prev) => {
-            const next = prev.map((r) =>
-              r.employeeId === payload.id
-                ? {
-                    ...r,
-                    employeeAvatar: payload.avatar,
-                    employeeNameKh: payload.nameKh || r.employeeNameKh,
-                    employeeNameEn: payload.nameEn || r.employeeNameEn,
-                  }
-                : r
-            );
-            safeSetJson('attend_records', JSON.stringify(next));
-            return next;
-          });
-        }
         setCurrentUser((curr) => {
           if (
             curr &&
-            (curr.employeeId === payload.id ||
-              curr.id === payload.id ||
-              curr.id === `user_${payload.id}` ||
-              curr.employeeCode === payload.code)
+            (curr.employeeId === incomingEmp.id ||
+              curr.id === incomingEmp.id ||
+              curr.id === `user_${incomingEmp.id}` ||
+              curr.employeeCode === incomingEmp.code)
           ) {
+            const recentEditTs = localEmployeeEditTimestampsRef.current.get(incomingEmp.id) || 0;
+            const keepLocalAvatar =
+              (Date.now() - recentEditTs < 20000 && (incomingEmp.updatedAt || 0) <= recentEditTs) ||
+              (isRealCustomAvatar(curr.avatar) && !isRealCustomAvatar(incomingEmp.avatar));
             const updated = {
               ...curr,
-              nameKh: payload.nameKh || curr.nameKh,
-              nameEn: payload.nameEn || curr.nameEn,
-              avatar: payload.avatar || curr.avatar,
-              branchId: payload.branchId || curr.branchId,
-              roleTitle: payload.role || curr.roleTitle,
+              nameKh: incomingEmp.nameKh || curr.nameKh,
+              nameEn: incomingEmp.nameEn || curr.nameEn,
+              avatar: keepLocalAvatar ? curr.avatar : (incomingEmp.avatar || curr.avatar),
+              branchId: incomingEmp.branchId || curr.branchId,
+              roleTitle: incomingEmp.role || curr.roleTitle,
             };
             safeSetJson('attend_auth_user', JSON.stringify(updated));
             return updated;
@@ -1643,6 +1675,7 @@ export default function App() {
         'punch'
       );
     };
+    triggerAdminPunchAlertRef.current = triggerAdminPunchAlert;
 
     // Subscribe to Supabase Realtime (Instant push across devices on Vercel)
     const unsubSupabase = subscribeToSupabaseRealtime((event, payload) => {
@@ -1653,26 +1686,35 @@ export default function App() {
       } else if (event === 'UPDATE_EMPLOYEE' && payload) {
         const updatedEmp: Employee = payload;
         setEmployees((prev) => {
-          const next = prev.map((e) => (e.id === updatedEmp.id ? { ...e, ...updatedEmp } : e));
+          const next = mergeEmployeesSafe(prev, [updatedEmp], localEmployeeEditTimestampsRef.current);
           safeSetJson('attend_employees', JSON.stringify(next));
           return next;
         });
-        if (updatedEmp.avatar) {
-          setAttendanceRecords((prev) => {
-            const next = prev.map((r) =>
-              r.employeeId === updatedEmp.id
-                ? {
-                    ...r,
-                    employeeAvatar: updatedEmp.avatar,
-                    employeeNameKh: updatedEmp.nameKh || r.employeeNameKh,
-                    employeeNameEn: updatedEmp.nameEn || r.employeeNameEn,
-                  }
-                : r
-            );
-            safeSetJson('attend_records', JSON.stringify(next));
-            return next;
-          });
-        }
+        setCurrentUser((curr) => {
+          if (
+            curr &&
+            (curr.employeeId === updatedEmp.id ||
+              curr.id === updatedEmp.id ||
+              curr.id === `user_${updatedEmp.id}` ||
+              curr.employeeCode === updatedEmp.code)
+          ) {
+            const recentEditTs = localEmployeeEditTimestampsRef.current.get(updatedEmp.id) || 0;
+            const keepLocalAvatar =
+              (Date.now() - recentEditTs < 20000 && (updatedEmp.updatedAt || 0) <= recentEditTs) ||
+              (isRealCustomAvatar(curr.avatar) && !isRealCustomAvatar(updatedEmp.avatar));
+            const updated = {
+              ...curr,
+              nameKh: updatedEmp.nameKh || curr.nameKh,
+              nameEn: updatedEmp.nameEn || curr.nameEn,
+              avatar: keepLocalAvatar ? curr.avatar : (updatedEmp.avatar || curr.avatar),
+              branchId: updatedEmp.branchId || curr.branchId,
+              roleTitle: updatedEmp.role || curr.roleTitle,
+            };
+            safeSetJson('attend_auth_user', JSON.stringify(updated));
+            return updated;
+          }
+          return curr;
+        });
       } else if ((event === 'SUBMIT_LEAVE' || event === 'SUBMIT_LEAVE_REQUEST') && payload) {
         const cleanRequest = payload;
         setLeaveRequests((prev) => {
@@ -1719,7 +1761,8 @@ export default function App() {
             ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
             ...KNOWN_DELETED_EMPLOYEE_IDS,
           ]);
-          const next = deduplicateAndFilterEmployees(mergeDatasets(prev, payload), tombstones);
+          const merged = mergeEmployeesSafe(prev, payload, localEmployeeEditTimestampsRef.current);
+          const next = deduplicateAndFilterEmployees(merged, tombstones);
           // Prevent unnecessary state change and re-render loop if employees are identical
           if (
             next.length === prev.length &&
@@ -1845,26 +1888,7 @@ export default function App() {
       }
     });
 
-    // 5. Start background Supabase Polling Sync as fallback (guarantees alert even if socket sleeps)
-    const unsubPolling = startSupabasePollingSync(
-      (newPunch) => triggerAdminPunchAlert(newPunch),
-      (newAlert) => addActionAlert(newAlert),
-      (records) => {
-        setAttendanceRecords((prev) => {
-          const prevMap = new Map(prev.map((r) => [r.id, r]));
-          const hasChange = records.some((r) => {
-            const existing = prevMap.get(r.id);
-            return !existing || existing.timestamp !== r.timestamp || existing.status !== r.status;
-          });
-          if (!hasChange) return prev;
-          const merged = mergeDatasets(prev, records);
-          try { safeSetJson('attend_records', JSON.stringify(merged)); } catch (_) {}
-          return merged;
-        });
-      }
-    );
-
-    // 6. Start resilient attendance & employee sync service (flushes mobile outbox & reconciles records and employees)
+    // Start resilient attendance & outbox sync service (for staff phones: flushes outbox only; no polling)
     const unsubAttendanceSync = startAttendanceSyncService(
       (syncedRecords) => {
         if (Array.isArray(syncedRecords) && syncedRecords.length > 0) {
@@ -1885,133 +1909,131 @@ export default function App() {
               ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
               ...KNOWN_DELETED_EMPLOYEE_IDS,
             ]);
-            const merged = mergeDatasets(prev, syncedEmployees);
+            const merged = mergeEmployeesSafe(prev, syncedEmployees, localEmployeeEditTimestampsRef.current);
             const cleaned = deduplicateAndFilterEmployees(merged, currentTombstones);
-            if (cleaned.length !== prev.length || cleaned.some((e, i) => prev[i]?.id !== e.id)) {
-              try { safeSetJson('attend_employees', JSON.stringify(cleaned)); } catch (_) {}
-              return cleaned;
+            if (
+              cleaned.length === prev.length &&
+              cleaned.every((e, i) => prev[i]?.id === e.id && prev[i]?.avatar === e.avatar && prev[i]?.updatedAt === e.updatedAt)
+            ) {
+              return prev;
             }
-            return prev;
+            try { safeSetJson('attend_employees', JSON.stringify(cleaned)); } catch (_) {}
+            return cleaned;
           });
         }
-      }
+      },
+      { isEmployee: () => currentUserRoleRef.current === 'employee' }
     );
 
     return () => {
-      unsubCloud();
       unsubConnection();
       unsubPresence();
       unsubSync();
       unsubSupabase();
-      unsubPolling();
       unsubAttendanceSync();
     };
   }, [lang]);
 
-  // Proactive Tab Visibility & Focus Sync
-  // When Admin unlocks mobile device, wakes PC, or switches back to tab after being offline overnight,
-  // immediately pulls canonical records, leaves, employees, and branches from Turso SQLite Cloud & Supabase.
+  // Background Supabase Polling Sync fallback: Admin / Manager / Supervisor only (never runs on staff phones)
+  useEffect(() => {
+    if (!currentUser || currentUser.role === 'employee') return;
+
+    const unsubPolling = startSupabasePollingSync(
+      (newPunch) => triggerAdminPunchAlertRef.current(newPunch),
+      (newAlert) => addActionAlert(newAlert),
+      (records) => {
+        setAttendanceRecords((prev) => {
+          const prevMap = new Map(prev.map((r) => [r.id, r]));
+          const hasChange = records.some((r) => {
+            const existing = prevMap.get(r.id);
+            return !existing || existing.timestamp !== r.timestamp || existing.status !== r.status;
+          });
+          if (!hasChange) return prev;
+          const merged = mergeDatasets(prev, records);
+          try { safeSetJson('attend_records', JSON.stringify(merged)); } catch (_) {}
+          return merged;
+        });
+      }
+    );
+
+    return () => {
+      unsubPolling();
+    };
+  }, [currentUser?.role, lang]);
+
+  // Lightweight Tab Visibility & Focus Sync (with 30s cooldown & recent-edit guard)
   useEffect(() => {
     let isFetching = false;
     const handleVisibilityOrFocus = async () => {
-      if (document.visibilityState === 'visible' && !isFetching) {
-        isFetching = true;
-        try {
-          const [tState, suState] = await Promise.all([
-            fetchInitialTursoData().catch(() => null),
-            fetchInitialSupabaseData().catch(() => null),
-          ]);
-          const canonicalState = tState || suState;
-          if (canonicalState) {
-            const incomingRecords = mergeDatasets(
-              tState?.attendanceRecords || [],
-              suState?.attendanceRecords || []
-            );
-            if (incomingRecords.length > 0) {
-              setAttendanceRecords((prev) => {
-                const prevMap = new Map(prev.map((r) => [r.id, r]));
-                const hasChange = incomingRecords.some((r) => {
-                  const existing = prevMap.get(r.id);
-                  return !existing || existing.timestamp !== r.timestamp || existing.status !== r.status;
-                });
-                if (!hasChange) return prev;
-                const merged = mergeDatasets(prev, incomingRecords);
-                try { safeSetJson('attend_records', JSON.stringify(merged)); } catch (_) {}
-                return merged;
-              });
-            }
-            const incomingEmps = (tState?.employees && tState.employees.length > 0)
-              ? tState.employees
-              : (suState?.employees || []);
-            if (incomingEmps.length > 0) {
-              setEmployees((prev) => {
-                const currentTombstones = new Set([
-                  ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
-                  ...KNOWN_DELETED_EMPLOYEE_IDS,
-                  ...(Array.isArray((tState as any)?.deletedEmployeeIds) ? (tState as any).deletedEmployeeIds : []),
-                  ...(Array.isArray((suState as any)?.deletedEmployeeIds) ? (suState as any).deletedEmployeeIds : []),
-                ]);
-                const merged = mergeDatasets(prev, incomingEmps);
-                const cleaned = deduplicateAndFilterEmployees(merged, currentTombstones);
-                if (cleaned.length === prev.length && cleaned.every((e, idx) => e.id === prev[idx]?.id && e.avatar === prev[idx]?.avatar)) {
-                  return prev;
-                }
-                try { safeSetJson('attend_employees', JSON.stringify(cleaned)); } catch (_) {}
-                return cleaned;
-              });
-            }
-            const incomingBranches = (tState?.branches && tState.branches.length > 0)
-              ? tState.branches
-              : (suState?.branches || []);
-            if (incomingBranches.length > 0) {
-              setBranches((prev) => {
-                const tombstones = new Set([
-                  ...safeGetJson<string[]>('attend_deleted_branch_ids', []),
-                  ...KNOWN_DELETED_BRANCH_IDS,
-                  ...(Array.isArray((tState as any)?.deletedBranchIds) ? (tState as any).deletedBranchIds : []),
-                  ...(Array.isArray((suState as any)?.deletedBranchIds) ? (suState as any).deletedBranchIds : []),
-                ]);
-                const merged = mergeDatasets(prev, incomingBranches).filter((b: Branch) => !tombstones.has(b.id));
-                if (merged.length === prev.length && merged.every((b, idx) => b.id === prev[idx]?.id && b.lat === prev[idx]?.lat && b.lng === prev[idx]?.lng)) {
-                  return prev;
-                }
-                try { safeSetJson('attend_branches', JSON.stringify(merged)); } catch (_) {}
-                return merged;
-              });
-            }
-            const incomingLeaves = (tState?.leaveRequests && tState.leaveRequests.length > 0)
-              ? tState.leaveRequests
-              : (suState?.leaveRequests || []);
-            if (incomingLeaves.length > 0) {
-              setLeaveRequests((prev) => {
-                const tombstones = new Set([
-                  ...safeGetJson<string[]>('attend_deleted_leave_ids', []),
-                  ...(Array.isArray((tState as any)?.deletedLeaveIds) ? (tState as any).deletedLeaveIds : []),
-                  ...(Array.isArray((suState as any)?.deletedLeaveIds) ? (suState as any).deletedLeaveIds : []),
-                ]);
-                const merged = mergeDatasets(prev, incomingLeaves).filter((l: LeaveRequest) => !tombstones.has(l.id));
-                try { safeSetJson('attend_leaves', JSON.stringify(merged)); } catch (_) {}
-                return merged;
-              });
-            }
-            const remoteClearedAt = Math.max(
-              Number((tState as any)?.alertsClearedAt || 0),
-              Number((suState as any)?.alertsClearedAt || 0)
-            );
-            if (remoteClearedAt > 0) {
-              const localClearedAt = Number(localStorage.getItem('attend_alerts_cleared_at') || 0);
-              if (remoteClearedAt > localClearedAt) {
-                setAlertsClearedAt(remoteClearedAt);
-                try { safeSetJson('attend_alerts_cleared_at', String(remoteClearedAt)); } catch (_) {}
-                setActionAlerts((prev) => prev.filter((a) => (a.rawTimestamp || 0) > remoteClearedAt));
-              }
-            }
-          }
-        } catch (e) {
-          console.warn('[FocusSync] Error syncing on focus:', e);
-        } finally {
-          isFetching = false;
+      if (document.visibilityState !== 'visible' || isFetching) return;
+
+      const now = Date.now();
+      // Skip focus sync if user just uploaded a photo / edited an employee (< 15s) to prevent mobile gallery return race
+      for (const editTs of localEmployeeEditTimestampsRef.current.values()) {
+        if (now - editTs < 15000) return;
+      }
+      // Enforce 30s cooldown between focus syncs
+      if (now - lastFocusSyncRef.current < 30000) return;
+      lastFocusSyncRef.current = now;
+
+      const isAdminOrMgr = currentUserRoleRef.current && currentUserRoleRef.current !== 'employee';
+      const shouldIncludeEmps = Boolean(isAdminOrMgr && now - lastEmpFocusSyncRef.current > 60000);
+      if (shouldIncludeEmps) {
+        lastEmpFocusSyncRef.current = now;
+      }
+
+      isFetching = true;
+      try {
+        const recent = await fetchRecentTursoUpdates(shouldIncludeEmps).catch(() => null);
+        if (!recent) return;
+
+        if (Array.isArray(recent.attendanceRecords) && recent.attendanceRecords.length > 0) {
+          setAttendanceRecords((prev) => {
+            const prevMap = new Map(prev.map((r) => [r.id, r]));
+            const hasChange = recent.attendanceRecords.some((r: AttendanceRecord) => {
+              const existing = prevMap.get(r.id);
+              return !existing || existing.timestamp !== r.timestamp || existing.status !== r.status;
+            });
+            if (!hasChange) return prev;
+            const merged = mergeDatasets(prev, recent.attendanceRecords);
+            try { safeSetJson('attend_records', JSON.stringify(merged)); } catch (_) {}
+            return merged;
+          });
         }
+
+        if (Array.isArray(recent.employees) && recent.employees.length > 0) {
+          setEmployees((prev) => {
+            const currentTombstones = new Set([
+              ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
+              ...KNOWN_DELETED_EMPLOYEE_IDS,
+              ...(Array.isArray(recent.deletedEmployeeIds) ? recent.deletedEmployeeIds : []),
+            ]);
+            const merged = mergeEmployeesSafe(prev, recent.employees, localEmployeeEditTimestampsRef.current);
+            const cleaned = deduplicateAndFilterEmployees(merged, currentTombstones);
+            if (
+              cleaned.length === prev.length &&
+              cleaned.every((e, idx) => e.id === prev[idx]?.id && e.avatar === prev[idx]?.avatar && e.updatedAt === prev[idx]?.updatedAt)
+            ) {
+              return prev;
+            }
+            try { safeSetJson('attend_employees', JSON.stringify(cleaned)); } catch (_) {}
+            return cleaned;
+          });
+        }
+
+        const remoteClearedAt = Number(recent.alertsClearedAt || 0);
+        if (remoteClearedAt > 0) {
+          const localClearedAt = Number(localStorage.getItem('attend_alerts_cleared_at') || 0);
+          if (remoteClearedAt > localClearedAt) {
+            setAlertsClearedAt(remoteClearedAt);
+            try { safeSetJson('attend_alerts_cleared_at', String(remoteClearedAt)); } catch (_) {}
+            setActionAlerts((prev) => prev.filter((a) => (a.rawTimestamp || 0) > remoteClearedAt));
+          }
+        }
+      } catch (e) {
+        console.warn('[FocusSync] Error syncing on focus:', e);
+      } finally {
+        isFetching = false;
       }
     };
 
@@ -2023,247 +2045,16 @@ export default function App() {
     };
   }, []);
 
-  // Sync with Firebase Cloud Firestore Database in real-time
-  useEffect(() => {
-    let isInitialCloudLoad = true;
-
-    const unsubscribe = subscribeToCloudDatabase(
-      (cloudData) => {
-        if (!cloudData) return;
-        isReceivingCloudUpdate.current = true;
-
-        if (Array.isArray(cloudData.branches) && (cloudData.branches.length > 0 || cloudData.isReset)) {
-          setBranches((prev) => {
-            const tombstones = new Set([
-              ...safeGetJson<string[]>('attend_deleted_branch_ids', []),
-              ...KNOWN_DELETED_BRANCH_IDS,
-            ]);
-            const raw = cloudData.isReset ? cloudData.branches! : mergeDatasets(prev, cloudData.branches!);
-            const next = raw.filter((b: Branch) => !tombstones.has(b.id));
-            safeSetJson('attend_branches', JSON.stringify(next));
-            return next;
-          });
-        }
-        if (Array.isArray(cloudData.employees) && (cloudData.employees.length > 0 || cloudData.isReset)) {
-          setEmployees((prev) => {
-            const tombstones = new Set([
-              ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
-              ...KNOWN_DELETED_EMPLOYEE_IDS,
-            ]);
-            const candidate = cloudData.isReset
-              ? cloudData.employees!
-              : (prev.length > 0 ? prev : cloudData.employees!);
-            const next = deduplicateAndFilterEmployees(candidate, tombstones);
-            safeSetJson('attend_employees', JSON.stringify(next));
-            return next;
-          });
-          setCurrentUser((curr) => {
-            if (curr) {
-              const liveEmp = cloudData.employees!.find(
-                (e) =>
-                  e.id === curr.employeeId ||
-                  e.code === curr.employeeCode ||
-                  e.id === curr.id ||
-                  `user_${e.id}` === curr.id ||
-                  (curr.email && e.email && e.email.toLowerCase() === curr.email.toLowerCase())
-              );
-              if (liveEmp) {
-                const updated = {
-                  ...curr,
-                  avatar: liveEmp.avatar || curr.avatar,
-                  branchId: liveEmp.branchId || curr.branchId,
-                  nameKh: liveEmp.nameKh || curr.nameKh,
-                  nameEn: liveEmp.nameEn || curr.nameEn,
-                  roleTitle: liveEmp.role || curr.roleTitle,
-                };
-                safeSetJson('attend_auth_user', JSON.stringify(updated));
-                return updated;
-              }
-            }
-            return curr;
-          });
-        }
-        if (Array.isArray(cloudData.attendanceRecords) && (cloudData.attendanceRecords.length > 0 || cloudData.isReset)) {
-          setAttendanceRecords((prevRecords) => {
-            const prevIds = new Set(prevRecords.map((r) => r.id));
-            const newPunches = cloudData.attendanceRecords!.filter((r) => !prevIds.has(r.id));
-
-            if (newPunches.length > 0 && !isInitialCloudLoad) {
-              playAlertChime('punch');
-              newPunches.forEach((record) => {
-                const empName = lang === 'km' ? (record.employeeNameKh || record.employeeNameEn) : (record.employeeNameEn || record.employeeNameKh);
-                const actionType = record.type === 'check_in' 
-                  ? (lang === 'km' ? 'បានចូលធ្វើការ (Check-In)' : 'Checked In') 
-                  : (lang === 'km' ? 'បានចេញពីការងារ (Check-Out)' : 'Checked Out');
-
-                addActionAlert({
-                  type: 'punch',
-                  titleKh: record.isWithinGeofence ? 'វត្តមានស្កេន GPS ថ្មី' : '⚠️ វត្តមានស្កេនខុសទីតាំង Geofence',
-                  titleEn: record.isWithinGeofence ? 'Real-time GPS Scan Punch' : '⚠️ Geofence Distance Warning',
-                  detailKh: `${empName} ${actionType} - ${record.branchNameKh || record.branchNameEn || ''} (${record.isWithinGeofence ? 'ក្នុងរង្វង់ GPS' : `ចម្ងាយ ${Math.round(record.distanceToBranch || 0)}m`})`,
-                  detailEn: `${empName} ${actionType} - ${record.branchNameEn || ''} (${record.isWithinGeofence ? 'Within GPS Geofence' : `${Math.round(record.distanceToBranch || 0)}m Out of Range`})`,
-                  actorName: empName,
-                  actorAvatar: record.employeeAvatar,
-                });
-
-                showLiveAlert(
-                  lang === 'km' ? '🟢 វត្តមានស្កេន GPS ថ្មី (Cloud Sync)' : '🟢 Real-time GPS Punch Synced',
-                  `${empName} ${actionType} - ${record.branchNameEn || ''}`,
-                  'punch'
-                );
-              });
-            }
-            const merged = cloudData.isReset
-              ? cloudData.attendanceRecords!
-              : mergeDatasets(prevRecords, cloudData.attendanceRecords!);
-            safeSetJson('attend_records', JSON.stringify(merged));
-            return merged;
-          });
-        }
-        if (Array.isArray(cloudData.leaveRequests)) {
-          setLeaveRequests((prevLeaves) => {
-            const prevIds = new Set(prevLeaves.map((l) => l.id));
-            const newPending = cloudData.leaveRequests!.filter(
-              (l) => !prevIds.has(l.id) && l.status === 'pending'
-            );
-            if (newPending.length > 0 && !isInitialCloudLoad) {
-              playAlertChime('leave');
-              newPending.forEach((req) => {
-                addActionAlert({
-                  type: 'leave_submit',
-                  titleKh: 'សំណើសុំច្បាប់ថ្មី',
-                  titleEn: 'New Staff Leave Request',
-                  detailKh: `${req.employeeNameKh || req.employeeNameEn || 'បុគ្គលិក'}: ${req.reason || ''} (${req.typeKh || req.category || 'ច្បាប់'})`,
-                  detailEn: `${req.employeeNameEn || 'Staff'}: ${req.reason || ''} (${req.startDate} → ${req.endDate})`,
-                  leaveRequestId: req.id,
-                  actorName: req.employeeNameKh || req.employeeNameEn,
-                  actorAvatar: req.employeeAvatar,
-                });
-                showLiveAlert(
-                  lang === 'km' ? '📋 ស្នើសុំច្បាប់ថ្មី (Cloud Sync)' : '📋 New Leave Request Submitted',
-                  `${req.employeeNameKh || req.employeeNameEn || 'Staff'}: ${req.reason || ''} (${req.startDate} → ${req.endDate})`,
-                  'leave'
-                );
-              });
-            }
-            const leaveTombstones = new Set(safeGetJson<string[]>('attend_deleted_leave_ids', []));
-            const raw = cloudData.isReset
-              ? cloudData.leaveRequests!
-              : mergeDatasets(prevLeaves, cloudData.leaveRequests!);
-            const merged = raw.filter((l: LeaveRequest) => !leaveTombstones.has(l.id));
-            safeSetJson('attend_leaves', JSON.stringify(merged));
-            return merged;
-          });
-        }
-        if (Array.isArray(cloudData.transferRecords)) {
-          setTransferRecords(cloudData.transferRecords);
-          safeSetJson('attend_transfers', JSON.stringify(cloudData.transferRecords));
-        }
-        if (Array.isArray(cloudData.branchTypes)) {
-          setBranchTypes(cloudData.branchTypes);
-          safeSetJson('attend_branch_types', JSON.stringify(cloudData.branchTypes));
-        }
-        if (cloudData.branding) {
-          setBranding(cloudData.branding);
-          safeSetJson('attend_branding', JSON.stringify(cloudData.branding));
-        }
-        if (Array.isArray(cloudData.rolePermissions)) {
-          setRolePermissions(cloudData.rolePermissions);
-          safeSetJson('attend_role_permissions', JSON.stringify(cloudData.rolePermissions));
-        }
-        if (cloudData.systemSettings) {
-          setSystemSettings(cloudData.systemSettings);
-          safeSetJson('attend_system_settings', JSON.stringify(cloudData.systemSettings));
-        }
-        if (cloudData.adminProfile) {
-          setAdminProfile(cloudData.adminProfile);
-          safeSetJson('attend_admin_profile', JSON.stringify(cloudData.adminProfile));
-          setCurrentUser((curr) => {
-            if (curr && (curr.role === 'admin' || curr.id === 'user_admin' || curr.username === 'admin')) {
-              const updated = { ...curr, ...cloudData.adminProfile };
-              safeSetJson('attend_auth_user', JSON.stringify(updated));
-              return updated;
-            }
-            return curr;
-          });
-        }
-        if (Array.isArray(cloudData.auditLogs)) {
-          setAuditLogs(cloudData.auditLogs);
-          safeSetJson('attend_audit_logs', JSON.stringify(cloudData.auditLogs));
-        }
-        if (Array.isArray(cloudData.shifts) && cloudData.shifts.length > 0) {
-          setShifts(cloudData.shifts);
-          safeSetJson('attend_shifts', JSON.stringify(cloudData.shifts));
-        }
-        if (Array.isArray(cloudData.staffAlerts) && cloudData.staffAlerts.length > 0) {
-          const clearedTime = alertsClearedAt || Number(localStorage.getItem('attend_alerts_cleared_at') || 0);
-          setActionAlerts((prev) => {
-            const prevIds = new Set(prev.map((a) => a.id));
-            const newAlerts = cloudData.staffAlerts!.filter(
-              (a: any) => !prevIds.has(a.id) && (a.rawTimestamp || 0) > clearedTime
-            );
-            if (newAlerts.length > 0) {
-              const merged = [...newAlerts, ...prev];
-              merged.sort((a, b) => (b.rawTimestamp || 0) - (a.rawTimestamp || 0));
-              return merged.slice(0, 50);
-            }
-            return prev;
-          });
-        }
-
-        if (!isInitialCloudLoad) {
-          setLiveToast({
-            title: lang === 'km' ? '☁️ ទិន្នន័យបានធ្វើសមកាលកម្ម' : '☁️ Cloud Database Synced',
-            message: lang === 'km' ? 'ទិន្នន័យចុងក្រោយត្រូវបានធ្វើបច្ចុប្បន្នភាពពី Cloud' : 'Latest data synced from cloud database.',
-            type: 'system'
-          });
-          setTimeout(() => setLiveToast(null), 3000);
-        }
-        isInitialCloudLoad = false;
-
-        setTimeout(() => {
-          isReceivingCloudUpdate.current = false;
-        }, 800);
-      },
-      () => {
-        // Only seed if Firestore is truly empty and this device has genuine local cache (not defaulted on empty browser)
-        if (hasLocalCache && (branches.length > 0 || employees.length > 0)) {
-          syncStateToCloudImmediate({
-            branches,
-            employees,
-            attendanceRecords,
-            leaveRequests,
-            transferRecords,
-            branchTypes,
-            branding,
-            rolePermissions,
-            systemSettings,
-            adminProfile,
-            auditLogs,
-            shifts,
-          });
-        }
-        isCloudInitializedRef.current = true;
-        setIsCloudSyncLoading(false);
-      }
-    );
-
-    return () => {
-      unsubscribe();
-    };
-  }, [lang]);
-
-  // Periodic background Turso SQLite Cloud reconciliation (every 15s) for Admins & Supervisors
-  // For regular staff on mobile devices, skip heavy full-database polling to conserve mobile CPU, RAM and battery
+  // Periodic background Turso SQLite Cloud reconciliation (every 25s, lightweight ~15KB) for Admins & Supervisors
   const isTursoSyncRunningRef = useRef(false);
   useEffect(() => {
-    if (currentUser?.role === 'employee') return;
+    if (!currentUser || currentUser.role === 'employee') return;
 
     const pollInterval = setInterval(() => {
-      if (isTursoSyncRunningRef.current) return;
+      if (document.visibilityState !== 'visible' || isTursoSyncRunningRef.current) return;
       isTursoSyncRunningRef.current = true;
 
-      fetchInitialTursoData()
+      fetchRecentTursoUpdates(false)
         .then((tursoState) => {
           if (!tursoState) return;
 
@@ -2299,10 +2090,10 @@ export default function App() {
         .finally(() => {
           isTursoSyncRunningRef.current = false;
         });
-    }, 12000);
+    }, 25000);
 
     return () => clearInterval(pollInterval);
-  }, [lang, alertsClearedAt]);
+  }, [lang, alertsClearedAt, currentUser?.role]);
 
   // Sync to local storage and Cloud Databases
   useEffect(() => {
@@ -2368,81 +2159,6 @@ export default function App() {
   useEffect(() => {
     safeSetJson('attend_shifts', JSON.stringify(shifts));
   }, [shifts]);
-
-  // Automatically sync any local modifications to Turso SQLite Cloud, Supabase, and Cloud Firestore (debounced)
-  useEffect(() => {
-    // Only push to cloud if:
-    // 1. Initial cloud fetch has finished
-    // 2. We are not currently receiving an update from the cloud
-    // 3. This is not the first component render
-    if (!isCloudInitializedRef.current) return;
-    if (isReceivingCloudUpdate.current) return;
-    if (!initialMountSkipped.current) {
-      initialMountSkipped.current = true;
-      return;
-    }
-
-    // Safety guard: Never push to cloud if branches or employees are unexpectedly empty
-    if (branches.length === 0 || employees.length === 0) {
-      return;
-    }
-
-    const timer = setTimeout(() => {
-      syncStateToTurso({
-        branches,
-        employees,
-        leaveRequests,
-        transferRecords,
-        branchTypes,
-        branding,
-        rolePermissions,
-        systemSettings,
-        adminProfile,
-        auditLogs,
-        shifts,
-      });
-
-      syncStateToCloudDatabase({
-        branches,
-        employees,
-        leaveRequests,
-        transferRecords,
-        branchTypes,
-        branding,
-        rolePermissions,
-        systemSettings,
-        adminProfile,
-        auditLogs,
-      });
-
-      syncStateToSupabase({
-        branches,
-        employees,
-        leaveRequests,
-        transferRecords,
-        branchTypes,
-        branding,
-        rolePermissions,
-        systemSettings,
-        adminProfile,
-        auditLogs,
-      });
-    }, 2000);
-
-    return () => clearTimeout(timer);
-  }, [
-    branches,
-    employees,
-    leaveRequests,
-    transferRecords,
-    branchTypes,
-    branding,
-    rolePermissions,
-    systemSettings,
-    adminProfile,
-    auditLogs,
-    shifts,
-  ]);
 
   // Handlers with Real-time synchronization
   const handleAddAttendanceRecord = (newRecord: AttendanceRecord) => {
@@ -2516,19 +2232,8 @@ export default function App() {
     });
     saveStaffAlertToSupabase(punchAlert);
 
-    // 2. Also save individual punch record directly to Firestore
-    saveAttendanceRecordToCloud(newRecord).then((ok) => {
-      if (ok) {
-        markPunchAsSynced(newRecord.id);
-      }
-    });
-    saveStaffAlertToCloud(punchAlert);
-
-    // 3. Broadcast to all WebSocket connected peers and BroadcastChannel
+    // 2. Broadcast to local multi-tab BroadcastChannel
     realtimeService.emit('PUNCH_ATTENDANCE', { record: newRecord });
-
-    // 4. Background batch sync
-    syncStateToCloudDatabase({ attendanceRecords: newRecordsList });
   };
 
   const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
@@ -2605,10 +2310,8 @@ export default function App() {
 
     if (targetRecord) {
       saveAttendancePunchToTurso(targetRecord);
-      saveAttendanceRecordToCloud(targetRecord);
       saveAttendancePunchToSupabase(targetRecord);
     }
-    syncStateToCloudDatabase({ attendanceRecords: nextRecords });
 
     realtimeService.emit('UPDATE_ATTENDANCE_RECORD', {
       recordId,
@@ -2628,100 +2331,87 @@ export default function App() {
   };
 
   const handleAddEmployee = (newEmp: Employee) => {
+    const now = Date.now();
     const preparedEmp: Employee = {
       ...newEmp,
       annualLeaveQuota: newEmp.annualLeaveQuota !== undefined ? newEmp.annualLeaveQuota : 18,
       annualLeaveUsed: newEmp.annualLeaveUsed !== undefined ? newEmp.annualLeaveUsed : 0,
       sickLeaveQuota: newEmp.sickLeaveQuota !== undefined ? newEmp.sickLeaveQuota : 7,
       sickLeaveUsed: newEmp.sickLeaveUsed !== undefined ? newEmp.sickLeaveUsed : 0,
+      updatedAt: now,
+      ...(isRealCustomAvatar(newEmp.avatar) ? { avatarUpdatedAt: now } : {}),
     };
+
+    localEmployeeEditTimestampsRef.current.set(preparedEmp.id, now);
 
     // Calculate synchronously so nextEmployees is guaranteed non-empty and has the new employee
     const nextEmployees = [preparedEmp, ...employees.filter((e) => e.id !== preparedEmp.id)];
     setEmployees(nextEmployees);
-    safeSetJson('attend_employees', JSON.stringify(nextEmployees));
+    safeSetJson('attend_employees', JSON.stringify(nextEmployees), true);
 
-    // 1. Turso SQLite Cloud (Always-on 24/7 persistent storage)
-    saveEmployeeToTurso(preparedEmp, nextEmployees);
-    syncStateToTurso({ employees: nextEmployees });
+    // 1. Turso SQLite Cloud (single-row upsert)
+    saveEmployeeToTurso(preparedEmp);
 
     // 2. Supabase Persistence & Instant Realtime Broadcast
     saveEmployeeToSupabase(preparedEmp, nextEmployees);
-    syncStateToSupabase({ employees: nextEmployees });
-    broadcastSupabaseEvent('ADD_EMPLOYEE', preparedEmp);
-    broadcastSupabaseEvent('UPDATE_EMPLOYEES_BATCH', nextEmployees);
 
-    // 3. Firebase Cloud Firestore
-    saveEmployeeToCloud(preparedEmp);
-    syncStateToCloudImmediate({ employees: sanitizeForFirestore(nextEmployees) });
-
-    // 4. Realtime socket
+    // 3. Realtime local multi-tab broadcast
     realtimeService.emit('ADD_EMPLOYEE', preparedEmp);
   };
 
   const handleUpdateEmployee = (updatedEmp: Employee) => {
-    // 1. Synchronously update in-memory and localStorage
-    const nextEmployees = employees.map((e) => (e.id === updatedEmp.id ? updatedEmp : e));
-    setEmployees(nextEmployees);
-    safeSetJson('attend_employees', JSON.stringify(nextEmployees));
+    const now = Date.now();
+    const stampedEmp: Employee = {
+      ...updatedEmp,
+      updatedAt: now,
+      ...(isRealCustomAvatar(updatedEmp.avatar) ? { avatarUpdatedAt: now } : {}),
+    };
 
-    const nextRecords = attendanceRecords.map((r) =>
-      r.employeeId === updatedEmp.id
-        ? {
-            ...r,
-            employeeNameKh: updatedEmp.nameKh,
-            employeeNameEn: updatedEmp.nameEn,
-            employeeAvatar: updatedEmp.avatar,
-          }
-        : r
-    );
-    setAttendanceRecords(nextRecords);
-    safeSetJson('attend_records', JSON.stringify(nextRecords));
+    localEmployeeEditTimestampsRef.current.set(stampedEmp.id, now);
+
+    // 1. Synchronously update in-memory and localStorage immediately (never overwritten by idle batch)
+    let latestList: Employee[] = [];
+    setEmployees((prev) => {
+      const exists = prev.some((e) => e.id === stampedEmp.id);
+      const next = exists
+        ? prev.map((e) => (e.id === stampedEmp.id ? stampedEmp : e))
+        : [stampedEmp, ...prev];
+      latestList = next;
+      safeSetJson('attend_employees', JSON.stringify(next), true);
+      return next;
+    });
 
     // Also sync currentUser if current session belongs to this employee
     setCurrentUser((curr) => {
       if (
         curr &&
-        (curr.employeeId === updatedEmp.id ||
-          curr.employeeCode === updatedEmp.code ||
-          curr.id === updatedEmp.id ||
-          curr.id === `user_${updatedEmp.id}`)
+        (curr.employeeId === stampedEmp.id ||
+          curr.employeeCode === stampedEmp.code ||
+          curr.id === stampedEmp.id ||
+          curr.id === `user_${stampedEmp.id}`)
       ) {
         const syncedUser: AuthUser = {
           ...curr,
-          nameKh: updatedEmp.nameKh,
-          nameEn: updatedEmp.nameEn,
-          avatar: updatedEmp.avatar,
-          branchId: updatedEmp.branchId,
-          roleTitle: updatedEmp.role,
+          nameKh: stampedEmp.nameKh,
+          nameEn: stampedEmp.nameEn,
+          avatar: stampedEmp.avatar,
+          branchId: stampedEmp.branchId,
+          roleTitle: stampedEmp.role,
         };
-        safeSetJson('attend_auth_user', JSON.stringify(syncedUser));
+        safeSetJson('attend_auth_user', JSON.stringify(syncedUser), true);
         return syncedUser;
       }
       return curr;
     });
 
-    // 1. Turso SQLite Cloud
-    saveEmployeeToTurso(updatedEmp, nextEmployees);
-    syncStateToTurso({ employees: nextEmployees });
+    // 2. Fast single-row Turso SQLite Cloud upsert (~10 KB instead of 620 KB)
+    saveEmployeeToTurso(stampedEmp);
 
-    // 2. Supabase Persistence & Instant Broadcast
-    saveEmployeeToSupabase(updatedEmp, nextEmployees);
-    syncStateToSupabase({ employees: nextEmployees });
-    broadcastSupabaseEvent('UPDATE_EMPLOYEE', updatedEmp);
-    broadcastSupabaseEvent('UPDATE_EMPLOYEES_BATCH', nextEmployees);
+    // 3. Single-employee Supabase Realtime broadcast (~10 KB) + background persistence
+    saveEmployeeToSupabase(stampedEmp, latestList.length > 0 ? latestList : undefined);
 
-    // 3. Direct single-item Cloud write: immediately persists avatar & info to Firestore!
-    saveEmployeeToCloud(updatedEmp);
-
-    // 4. Realtime event emit
-    realtimeService.emit('UPDATE_EMPLOYEE', updatedEmp);
-
-    // 5. Background cloud batch sync
-    syncStateToCloudDatabase({
-      employees: sanitizeForFirestore(nextEmployees),
-      attendanceRecords: sanitizeForFirestore(nextRecords),
-    });
+    // 4. Local multi-tab BroadcastChannel
+    realtimeService.emit('UPDATE_EMPLOYEE', stampedEmp);
   };
 
   const handleBatchUpdateEmployees = useCallback((newEmployeesList: Employee[]) => {
@@ -2731,7 +2421,7 @@ export default function App() {
         ...safeGetJson<string[]>('attend_deleted_employee_ids', []),
         ...KNOWN_DELETED_EMPLOYEE_IDS,
       ]);
-      const merged = mergeDatasets(prev, newEmployeesList);
+      const merged = mergeEmployeesSafe(prev, newEmployeesList, localEmployeeEditTimestampsRef.current);
       const cleaned = deduplicateAndFilterEmployees(merged, tombstones);
       try { safeSetJson('attend_employees', JSON.stringify(cleaned)); } catch (_) {}
       return cleaned;
@@ -2748,26 +2438,25 @@ export default function App() {
     let nextEmployees: Employee[] = [];
     setEmployees((prev) => {
       nextEmployees = deduplicateAndFilterEmployees(prev.filter((e) => e.id !== id), nextDeleted);
-      safeSetJson('attend_employees', JSON.stringify(nextEmployees));
+      safeSetJson('attend_employees', JSON.stringify(nextEmployees), true);
       return nextEmployees;
     });
 
     // 1. Turso SQLite Cloud
     deleteEmployeeFromTurso(id, nextEmployees);
-    syncStateToTurso({ employees: nextEmployees, deletedEmployeeIds: deletedArr });
+    syncStateToTurso({ deletedEmployeeIds: deletedArr });
 
     // 2. Supabase Sync & Broadcast
     syncStateToSupabase({ employees: nextEmployees, deletedEmployeeIds: deletedArr } as any);
     broadcastSupabaseEvent('DELETE_EMPLOYEE', { id });
 
     realtimeService.emit('DELETE_EMPLOYEE', { id });
-    syncStateToCloudImmediate({ employees: sanitizeForFirestore(nextEmployees) });
   };
 
   const handleUpdateEmployeesList = (nextEmployees: Employee[]) => {
     const cleaned = deduplicateAndFilterEmployees(nextEmployees, deletedEmployeeIds);
     setEmployees(cleaned);
-    safeSetJson('attend_employees', JSON.stringify(cleaned));
+    safeSetJson('attend_employees', JSON.stringify(cleaned), true);
 
     // Turso SQLite Cloud
     syncStateToTurso({ employees: cleaned });
@@ -2777,7 +2466,6 @@ export default function App() {
     broadcastSupabaseEvent('UPDATE_EMPLOYEES_BATCH', cleaned);
 
     realtimeService.emit('UPDATE_EMPLOYEES_BATCH', cleaned);
-    syncStateToCloudImmediate({ employees: sanitizeForFirestore(cleaned) });
   };
 
   const handleUpdateBranch = (updatedBranch: Branch) => {
@@ -2796,7 +2484,6 @@ export default function App() {
     broadcastSupabaseEvent('UPDATE_BRANCH', updatedBranch);
 
     realtimeService.emit('UPDATE_BRANCH', updatedBranch);
-    syncStateToCloudImmediate({ branches: sanitizeForFirestore(nextBranches) });
   };
 
   const handleUpdateBranchLocation = (
@@ -2918,7 +2605,6 @@ export default function App() {
     broadcastSupabaseEvent('UPDATE_BRANCH', newBranch);
 
     realtimeService.emit('UPDATE_BRANCH', newBranch);
-    syncStateToCloudImmediate({ branches: sanitizeForFirestore(nextBranches) });
   };
 
   const handleDeleteBranch = (branchId: string) => {
@@ -2937,14 +2623,13 @@ export default function App() {
 
     // Turso SQLite Cloud
     deleteBranchFromTurso(branchId, nextBranches);
-    syncStateToTurso({ branches: nextBranches, deletedBranchIds: deletedArr });
+    syncStateToTurso({ deletedBranchIds: deletedArr });
 
     // Supabase Sync & Broadcast
     syncStateToSupabase({ branches: nextBranches, deletedBranchIds: deletedArr } as any);
     broadcastSupabaseEvent('DELETE_BRANCH', { id: branchId });
 
     realtimeService.emit('DELETE_BRANCH', { id: branchId });
-    syncStateToCloudImmediate({ branches: sanitizeForFirestore(nextBranches) });
   };
 
   const handleAddBranchType = (typeConfig: BranchTypeConfig) => {
@@ -2952,6 +2637,7 @@ export default function App() {
       const updated = [...prev, typeConfig];
       safeSetJson('attend_branch_types', JSON.stringify(updated));
       syncStateToTurso({ branchTypes: updated });
+      syncStateToSupabase({ branchTypes: updated });
       return updated;
     });
   };
@@ -2961,6 +2647,7 @@ export default function App() {
       const updated = prev.map((t) => (t.id === typeConfig.id ? typeConfig : t));
       safeSetJson('attend_branch_types', JSON.stringify(updated));
       syncStateToTurso({ branchTypes: updated });
+      syncStateToSupabase({ branchTypes: updated });
       return updated;
     });
   };
@@ -2970,6 +2657,7 @@ export default function App() {
       const updated = prev.filter((t) => t.id !== typeId);
       safeSetJson('attend_branch_types', JSON.stringify(updated));
       syncStateToTurso({ branchTypes: updated });
+      syncStateToSupabase({ branchTypes: updated });
       return updated;
     });
   };
@@ -2977,19 +2665,29 @@ export default function App() {
   const handleUpdateBranding = (newBranding: CompanyBranding) => {
     setBranding(newBranding);
     syncStateToTurso({ branding: newBranding });
+    syncStateToSupabase({ branding: newBranding });
     realtimeService.emit('UPDATE_BRANDING', newBranding);
   };
 
   const handleUpdateSystemSettings = (newSettings: SystemSettings) => {
     setSystemSettings(newSettings);
     syncStateToTurso({ systemSettings: newSettings });
+    syncStateToSupabase({ systemSettings: newSettings });
     realtimeService.emit('UPDATE_SETTINGS', newSettings);
   };
 
   const handleUpdateRolePermissions = (newRoles: RolePermission[]) => {
     setRolePermissions(newRoles);
     syncStateToTurso({ rolePermissions: newRoles });
+    syncStateToSupabase({ rolePermissions: newRoles });
     realtimeService.emit('UPDATE_ROLE_PERMISSIONS', newRoles);
+  };
+
+  const handleUpdateShifts = (nextShifts: Shift[]) => {
+    setShifts(nextShifts);
+    safeSetJson('attend_shifts', JSON.stringify(nextShifts));
+    syncStateToTurso({ shifts: nextShifts });
+    syncStateToSupabase({ shifts: nextShifts });
   };
 
   const handleSubmitLeaveRequest = (newRequest: LeaveRequest) => {
@@ -3034,12 +2732,6 @@ export default function App() {
       status: 'warning',
     };
     handleAddAuditLog(logEntry);
-
-    // Sync to Cloud Firestore Universal DB immediately
-    syncStateToCloudImmediate({
-      leaveRequests: sanitizeForFirestore(nextLeaves),
-      auditLogs: sanitizeForFirestore([logEntry, ...auditLogs]),
-    });
 
     // Sync to Turso SQLite Cloud
     saveLeaveRequestToTurso(cleanRequest);
@@ -3155,13 +2847,6 @@ export default function App() {
       }
     }
 
-    // Immediate Firestore synchronization
-    syncStateToCloudImmediate({
-      leaveRequests: sanitizeForFirestore(nextLeaves),
-      employees: sanitizeForFirestore(nextEmployees),
-      auditLogs: sanitizeForFirestore([logEntry, ...auditLogs]),
-    });
-
     // Sync to Turso SQLite Cloud
     syncStateToTurso({ leaveRequests: nextLeaves, employees: nextEmployees, auditLogs: [logEntry, ...auditLogs] });
 
@@ -3194,14 +2879,13 @@ export default function App() {
 
     // Turso SQLite Cloud
     deleteLeaveRequestsFromTurso([requestId], nextLeaves);
-    syncStateToTurso({ leaveRequests: nextLeaves, deletedLeaveIds: deletedArr });
+    syncStateToTurso({ deletedLeaveIds: deletedArr });
 
     // Supabase Sync & Broadcast
     syncStateToSupabase({ leaveRequests: nextLeaves, deletedLeaveIds: deletedArr } as any);
     broadcastSupabaseEvent('DELETE_LEAVE', { id: requestId });
 
     realtimeService.emit('DELETE_LEAVE', { id: requestId });
-    syncStateToCloudImmediate({ leaveRequests: sanitizeForFirestore(nextLeaves) });
   };
 
   const handleClearLeaveApprovals = (scope: 'processed' | 'all' = 'processed') => {
@@ -3238,14 +2922,13 @@ export default function App() {
 
     // Turso SQLite Cloud
     deleteLeaveRequestsFromTurso(idsToDelete, nextLeaves);
-    syncStateToTurso({ leaveRequests: nextLeaves, deletedLeaveIds: deletedArr });
+    syncStateToTurso({ deletedLeaveIds: deletedArr });
 
     // Supabase Sync & Broadcast
     syncStateToSupabase({ leaveRequests: nextLeaves, deletedLeaveIds: deletedArr } as any);
     broadcastSupabaseEvent('CLEAR_LEAVES', { scope, deletedIds: idsToDelete });
 
     realtimeService.emit('CLEAR_LEAVES', { scope, deletedIds: idsToDelete });
-    syncStateToCloudImmediate({ leaveRequests: sanitizeForFirestore(nextLeaves) });
   };
 
   const handleAddAuditLog = (log: AuditLogEntry) => {
@@ -3275,7 +2958,7 @@ export default function App() {
       employeeNameKh: emp?.nameKh || '',
       employeeNameEn: emp?.nameEn || '',
       employeeCode: emp?.code || '',
-      employeeAvatar: emp?.avatar || '',
+      employeeAvatar: isRealCustomAvatar(emp?.avatar) && !emp?.avatar.startsWith('data:') ? emp!.avatar : '',
       fromBranchId: fromBranch?.id || '',
       fromBranchNameKh: fromBranch?.nameKh || '',
       fromBranchNameEn: fromBranch?.nameEn || '',
@@ -3330,11 +3013,11 @@ export default function App() {
       employees: nextEmployees,
       transferRecords: nextTransfers,
     });
-    realtimeService.emit('TRANSFER_EMPLOYEE', record);
-    syncStateToCloudImmediate({
-      employees: sanitizeForFirestore(nextEmployees),
-      transferRecords: sanitizeForFirestore(nextTransfers),
+    syncStateToSupabase({
+      employees: nextEmployees,
+      transferRecords: nextTransfers,
     });
+    realtimeService.emit('TRANSFER_EMPLOYEE', record);
 
     handleAddAuditLog({
       id: `log_${Date.now()}`,
@@ -3627,9 +3310,10 @@ export default function App() {
       auditLogs: backupData.auditLogs || auditLogs,
     };
 
-    // Persist immediately to Turso SQLite Cloud & Cloud Firestore
+    // Persist immediately to Turso SQLite Cloud, Supabase & optional Firebase backup (lazy-loaded)
     syncStateToTurso(restorePayload);
-    syncStateToCloudImmediate(restorePayload);
+    syncStateToSupabase(restorePayload);
+    loadFirebaseSync().then((m) => m.syncStateToCloudImmediate(restorePayload)).catch(() => {});
 
     realtimeService.emit('SYSTEM_RESTORE', { backupData, restoreMode: mode });
 
@@ -3702,9 +3386,10 @@ export default function App() {
       systemSettings: type === 'demo_seed' ? INITIAL_SYSTEM_SETTINGS : systemSettings,
     };
 
-    // Sync reset to Turso SQLite Cloud & Cloud Firestore
+    // Sync reset to Turso SQLite Cloud, Supabase & optional Firebase (lazy-loaded)
     syncStateToTurso(resetPayload);
-    syncStateToCloudDatabase(resetPayload);
+    syncStateToSupabase(resetPayload);
+    loadFirebaseSync().then((m) => m.syncStateToCloudDatabase(resetPayload)).catch(() => {});
 
     realtimeService.emit('SYSTEM_RESET', { resetType: type });
 
@@ -3724,13 +3409,13 @@ export default function App() {
 
   const handleUpdateUserProfile = (updatedUser: AuthUser, updatedEmp?: Employee) => {
     setCurrentUser(updatedUser);
-    safeSetJson('attend_auth_user', JSON.stringify(updatedUser));
+    safeSetJson('attend_auth_user', JSON.stringify(updatedUser), true);
 
     if (updatedUser.role === 'admin' || updatedUser.id === 'user_admin' || updatedUser.username === 'admin') {
       setAdminProfile(updatedUser);
-      safeSetJson('attend_admin_profile', JSON.stringify(updatedUser));
+      safeSetJson('attend_admin_profile', JSON.stringify(updatedUser), true);
       syncStateToTurso({ adminProfile: updatedUser });
-      syncStateToCloudImmediate({ adminProfile: updatedUser });
+      syncStateToSupabase({ adminProfile: updatedUser });
     }
 
     // Flexible employee matching so staff profile change ALWAYS updates their directory avatar & info
@@ -3747,15 +3432,19 @@ export default function App() {
 
     let finalMergedEmp: Employee | undefined = undefined;
     if (matchedEmployee) {
+      const now = Date.now();
+      const nextAvatar = updatedUser.avatar || matchedEmployee.avatar;
       finalMergedEmp = {
         ...matchedEmployee,
-        avatar: updatedUser.avatar || matchedEmployee.avatar,
+        avatar: nextAvatar,
         nameKh: updatedUser.nameKh || matchedEmployee.nameKh,
         nameEn: updatedUser.nameEn || matchedEmployee.nameEn,
         pinCode: updatedUser.pinCode || matchedEmployee.pinCode,
         phone: (updatedEmp && updatedEmp.phone) || updatedUser.phone || matchedEmployee.phone,
         email: (updatedEmp && updatedEmp.email) || updatedUser.email || matchedEmployee.email,
         address: (updatedEmp && updatedEmp.address) || updatedUser.address || matchedEmployee.address || '',
+        updatedAt: now,
+        ...(isRealCustomAvatar(nextAvatar) ? { avatarUpdatedAt: now } : {}),
       };
       handleUpdateEmployee(finalMergedEmp);
     }
@@ -3860,7 +3549,7 @@ export default function App() {
           </div>
           <div className="flex items-center space-x-2.5 text-lg font-bold text-slate-100 mb-1">
             <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
-            <span>{lang === 'km' ? 'កំពុងទាញយកទិន្នន័យពី Cloud Firestore...' : 'Loading Data from Cloud Firestore...'}</span>
+            <span>{lang === 'km' ? 'កំពុងទាញយកទិន្នន័យពី Cloud Database...' : 'Loading Data from Cloud Database...'}</span>
           </div>
           <p className="text-xs text-slate-400 max-w-sm">
             {lang === 'km'
@@ -4029,7 +3718,7 @@ export default function App() {
               branches={branches}
               attendanceRecords={attendanceRecords}
               shifts={shifts}
-              onUpdateShifts={setShifts}
+              onUpdateShifts={handleUpdateShifts}
               onAddEmployee={handleAddEmployee}
               onUpdateEmployee={handleUpdateEmployee}
               onDeleteEmployee={handleDeleteEmployee}
@@ -4105,7 +3794,7 @@ export default function App() {
               onUpdateLeaveStatus={handleUpdateLeaveStatus}
               transferRecords={transferRecords}
               shifts={shifts}
-              onUpdateShifts={setShifts}
+              onUpdateShifts={handleUpdateShifts}
               onRestoreBackup={handleRestoreBackup}
               onResetSystem={handleResetSystem}
               onUpdateLeaveRequests={setLeaveRequests}
@@ -4278,9 +3967,10 @@ export default function App() {
               }
             }}
             onUpdatePhoto={(empId, newUrl) => {
-              setEmployees((prev) =>
-                prev.map((e) => (e.id === empId ? { ...e, avatar: newUrl } : e))
-              );
+              const target = employees.find((e) => e.id === empId) || onlineCardEmp;
+              if (target) {
+                handleUpdateEmployee({ ...target, avatar: newUrl });
+              }
               if (onlineCardEmp.id === empId) {
                 setOnlineCardEmp((prev) => prev ? { ...prev, avatar: newUrl } : null);
               }

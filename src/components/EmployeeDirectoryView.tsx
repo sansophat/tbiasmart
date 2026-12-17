@@ -165,7 +165,7 @@ interface EmployeeDirectoryViewProps {
   branding?: CompanyBranding;
 }
 
-const DEFAULT_AVATAR = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300&auto=format&fit=crop&q=80';
+const DEFAULT_AVATAR = '';
 
 export const EmployeeDirectoryView: React.FC<EmployeeDirectoryViewProps> = ({
   employees,

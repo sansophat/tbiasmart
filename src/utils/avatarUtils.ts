@@ -55,17 +55,28 @@ export function getFallbackAvatar(name: string = 'Staff', customBg?: string): st
 export const DEFAULT_AVATAR = getFallbackAvatar('Staff', '#4f46e5');
 
 /**
- * Helper to check if an avatar string is a usable, non-expired image URL or data URI
+ * Helper to check if an avatar string is a usable, non-expired, non-demo image URL or data URI
  */
 function isValidAvatarUrl(url?: string | null): boolean {
   if (!url || typeof url !== 'string') return false;
   const trimmed = url.trim();
   if (!trimmed || trimmed === 'null' || trimmed === 'undefined' || trimmed === '""') return false;
   if (trimmed.startsWith('blob:')) return false; // Expired browser blob URL
+  if (trimmed.includes('images.unsplash.com')) return false; // Block legacy demo portrait URLs
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('data:image/')) {
     return true;
   }
   return false;
+}
+
+/**
+ * Checks whether an avatar string is a real user-uploaded/custom photo (not SVG initial or demo Unsplash URL)
+ */
+export function isRealCustomAvatar(url?: string | null): boolean {
+  if (!isValidAvatarUrl(url)) return false;
+  const trimmed = url!.trim();
+  if (trimmed.startsWith('data:image/svg+xml')) return false;
+  return true;
 }
 
 /**

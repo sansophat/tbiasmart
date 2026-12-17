@@ -11,6 +11,7 @@ import {
   Sparkles
 } from 'lucide-react';
 import { Employee, Branch, BranchTransferRecord, Language } from '../types';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface BranchTransferModalProps {
   isOpen: boolean;
@@ -101,13 +102,10 @@ export const BranchTransferModal: React.FC<BranchTransferModalProps> = ({
         {/* Employee Summary Card */}
         <div className="flex items-center space-x-3.5 bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
           <img
-            src={employee.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces'}
+            src={resolveAvatar(employee.avatar, null, employee.nameEn || employee.nameKh || 'Staff')}
             alt={employee.nameEn}
             referrerPolicy="no-referrer"
-            onError={(e) => {
-              e.currentTarget.onerror = null;
-              e.currentTarget.src = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces';
-            }}
+            onError={(e) => handleAvatarError(e, employee.nameEn || employee.nameKh || 'Staff')}
             className="w-12 h-12 rounded-xl object-cover border border-slate-200 shadow-sm bg-slate-200"
           />
           <div className="flex-1 min-w-0">

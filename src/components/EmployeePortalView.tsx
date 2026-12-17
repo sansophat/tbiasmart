@@ -81,7 +81,7 @@ export const EmployeePortalView: React.FC<EmployeePortalViewProps> = ({
   const safeLeaveRequests = Array.isArray(leaveRequests) ? leaveRequests : [];
   const safeAttendanceRecords = Array.isArray(attendanceRecords) ? attendanceRecords : [];
 
-  const currentEmp = safeEmployees.find(
+  const matchedRealEmp = safeEmployees.find(
     (e) =>
       e &&
       (e.id === currentUser?.employeeId ||
@@ -91,7 +91,9 @@ export const EmployeePortalView: React.FC<EmployeePortalViewProps> = ({
         `user_${e.id}` === currentUser?.id ||
         (currentUser?.username && e.code?.toLowerCase() === currentUser.username.toLowerCase()) ||
         (currentUser?.email && e.email && e.email.toLowerCase() === currentUser.email.toLowerCase()))
-  ) || {
+  );
+
+  const currentEmp = matchedRealEmp || {
     id: currentUser?.employeeId || currentUser?.id || 'emp_temp',
     code: currentUser?.employeeCode || currentUser?.username || 'EMP-USER',
     nameKh: currentUser?.nameKh || 'បុគ្គលិក',
@@ -102,7 +104,7 @@ export const EmployeePortalView: React.FC<EmployeePortalViewProps> = ({
     role: currentUser?.roleTitle || 'Staff Member',
     roleKh: 'បុគ្គលិក',
     shiftId: 'shift_office',
-    avatar: currentUser?.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop&q=80',
+    avatar: currentUser?.avatar || '',
     phone: '012 345 678',
     email: currentUser?.email || 'user@enterprise.com.kh',
     status: 'active' as const,
@@ -999,12 +1001,14 @@ export const EmployeePortalView: React.FC<EmployeePortalViewProps> = ({
             <EmployeeImageUploader
               currentAvatar={currentEmp.avatar}
               onAvatarChange={(newAvatarUrl) => {
-                const updatedEmp: Employee = { ...(currentEmp as Employee), avatar: newAvatarUrl };
-                if (onUpdateEmployee) {
-                  onUpdateEmployee(updatedEmp);
-                }
+                const now = Date.now();
+                const updatedEmp: Employee | undefined = matchedRealEmp
+                  ? { ...matchedRealEmp, avatar: newAvatarUrl, updatedAt: now, avatarUpdatedAt: now }
+                  : undefined;
                 if (onUpdateUserProfile) {
                   onUpdateUserProfile({ ...currentUser, avatar: newAvatarUrl }, updatedEmp);
+                } else if (updatedEmp && onUpdateEmployee) {
+                  onUpdateEmployee(updatedEmp);
                 }
                 try {
                   const savedUser = localStorage.getItem('attend_auth_user');

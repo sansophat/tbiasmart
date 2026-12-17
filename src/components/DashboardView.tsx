@@ -53,6 +53,7 @@ import {
 } from '../utils/rosterUtils';
 import { DashboardLeaveApprovals } from './DashboardLeaveApprovals';
 import { RealtimeActionAlertCenter, ActionAlertItem } from './RealtimeActionAlertCenter';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface DashboardViewProps {
   branches: Branch[];
@@ -1005,15 +1006,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {pendingLocationExceptions.map((rec) => (
+            {pendingLocationExceptions.map((rec) => {
+              const exMatchedEmp = employees.find(
+                (e) => e.id === rec.employeeId || (rec.employeeCode && e.code?.toLowerCase() === rec.employeeCode.toLowerCase())
+              );
+              const exAvatarSrc = resolveAvatar(
+                rec.selfieUrl,
+                exMatchedEmp?.avatar || rec.employeeAvatar,
+                rec.employeeNameEn || rec.employeeNameKh || 'Staff'
+              );
+              return (
               <div
                 key={rec.id}
                 className="bg-white border border-amber-200 rounded-2xl p-4 shadow-sm flex flex-col justify-between space-y-3"
               >
                 <div className="flex items-start space-x-3">
                   <img
-                    src={rec.selfieUrl || rec.employeeAvatar}
+                    src={exAvatarSrc}
                     alt={rec.employeeNameEn}
+                    onError={(e) => handleAvatarError(e, rec.employeeNameEn || rec.employeeNameKh || 'Staff')}
                     className="w-14 h-14 rounded-xl object-cover border border-amber-200 shadow-sm shrink-0"
                   />
                   <div className="min-w-0 flex-1 text-xs">
@@ -1048,7 +1059,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -1322,10 +1334,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   endTimeStr,
                 } = meta;
 
-                const avatarSrc =
-                  rec.employeeAvatar ||
-                  matchedEmp?.avatar ||
-                  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80';
+                const avatarSrc = resolveAvatar(
+                  matchedEmp?.avatar,
+                  rec.employeeAvatar,
+                  rec.employeeNameEn || rec.employeeNameKh || matchedEmp?.nameEn || 'Staff'
+                );
 
                 const isLatePunch = isRecordLate(rec, employees, shifts, branches);
                 const effectiveStatus: AttendanceStatus =
@@ -1357,11 +1370,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             src={avatarSrc}
                             alt={rec.employeeNameEn || 'Employee'}
                             referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              e.currentTarget.onerror = null;
-                              e.currentTarget.src =
-                                'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80';
-                            }}
+                            onError={(e) => handleAvatarError(e, rec.employeeNameEn || rec.employeeNameKh || 'Staff')}
                             className="w-11 h-11 rounded-xl object-cover border-2 border-indigo-200 shadow-sm bg-slate-200 group-hover/avatar:ring-2 group-hover/avatar:ring-indigo-500 group-hover/avatar:scale-105 transition-all"
                           />
                           <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-indigo-600 text-white flex items-center justify-center text-[9px] font-bold shadow-xs group-hover/avatar:bg-indigo-700">
@@ -1578,14 +1587,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     e.code === tr.employeeCode ||
                     (tr.employeeNameEn && e.nameEn && String(e.nameEn).toLowerCase() === String(tr.employeeNameEn).toLowerCase())
                 );
-                const avatarSrc =
-                  tr.employeeAvatar ||
-                  matchedEmp?.avatar ||
-                  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces';
                 const displayName =
                   lang === 'km'
                     ? tr.employeeNameKh || matchedEmp?.nameKh || tr.employeeNameEn
                     : tr.employeeNameEn || matchedEmp?.nameEn || 'Staff';
+                const avatarSrc = resolveAvatar(
+                  matchedEmp?.avatar,
+                  tr.employeeAvatar,
+                  displayName
+                );
 
                 return (
                   <div
@@ -1598,11 +1608,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           src={avatarSrc}
                           alt={displayName}
                           referrerPolicy="no-referrer"
-                          onError={(e) => {
-                            e.currentTarget.onerror = null;
-                            e.currentTarget.src =
-                              'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces';
-                          }}
+                          onError={(e) => handleAvatarError(e, displayName)}
                           className="w-8 h-8 rounded-xl object-cover border border-slate-200 shadow-xs bg-slate-200 shrink-0"
                         />
                         <div className="min-w-0">
@@ -1672,10 +1678,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           branches.find((b) => b.id === (matchedEmp?.branchId || selectedStaffInfoRecord.branchId)) ||
           branches[0];
 
-        const avatarSrc =
-          selectedStaffInfoRecord.employeeAvatar ||
-          matchedEmp?.avatar ||
-          'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300&auto=format&fit=crop&q=80';
+        const avatarSrc = resolveAvatar(
+          matchedEmp?.avatar,
+          selectedStaffInfoRecord.employeeAvatar,
+          selectedStaffInfoRecord.employeeNameEn || selectedStaffInfoRecord.employeeNameKh || 'Staff'
+        );
 
         // Recent attendance history across all days for this staff member (grouped by local date)
         const allStaffRecords = attendanceRecords

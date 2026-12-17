@@ -31,6 +31,7 @@ import { AuthUser, Branch, CompanyBranding, Language, UserGeoLocation, Employee 
 import { toKhmerNumeral } from '../utils/geoUtils';
 import { AdminQuickVisualWidget } from './AdminQuickVisualWidget';
 import { ActionAlertItem } from './RealtimeActionAlertCenter';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface NavbarProps {
   activeTab: string;
@@ -438,19 +439,24 @@ export const Navbar: React.FC<NavbarProps> = ({
                         {lang === 'km' ? 'មិនទាន់មានសកម្មភាពថ្មីទេ' : 'No staff activity recorded yet'}
                       </div>
                     ) : (
-                      actionAlerts.slice(0, 15).map((a) => (
+                      actionAlerts.slice(0, 15).map((a) => {
+                        const matchedEmp = a.actorName
+                          ? employees.find((e) => e.nameKh === a.actorName || e.nameEn === a.actorName)
+                          : undefined;
+                        const resolvedActorAvatar = resolveAvatar(matchedEmp?.avatar, a.actorAvatar, a.actorName || 'Staff');
+                        return (
                         <div
                           key={a.id}
                           className={`p-2.5 rounded-2xl border text-xs flex items-center space-x-2.5 shadow-2xs ${
                             a.isUnread ? 'bg-indigo-50/70 border-indigo-200' : 'bg-slate-50/70 border-slate-100'
                           }`}
                         >
-                          {a.actorAvatar ? (
+                          {a.actorAvatar || matchedEmp?.avatar ? (
                             <img
-                              src={a.actorAvatar}
+                              src={resolvedActorAvatar}
                               alt=""
                               className="w-8 h-8 rounded-xl object-cover border border-slate-200 shrink-0"
-                              onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                              onError={(e) => handleAvatarError(e, a.actorName || 'Staff')}
                             />
                           ) : (
                             <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 text-white font-bold text-xs ${
@@ -473,7 +479,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                             </p>
                           </div>
                         </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
 

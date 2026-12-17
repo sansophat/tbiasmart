@@ -97,6 +97,8 @@ export interface Employee {
   shiftEndTime?: string;          // Optional custom end time (e.g. "14:30")
   workingHoursText?: string;      // Formatted working hours (e.g. "06:30 - 14:30 (8h)")
   scheduledDailyHours?: number;   // Daily planned work hours (e.g. 8.0, 8.5)
+  updatedAt?: number;             // Last modification epoch ms for conflict-free sync
+  avatarUpdatedAt?: number;       // Last avatar change epoch ms to prevent stale demo overwrites
 }
 
 export interface Shift {

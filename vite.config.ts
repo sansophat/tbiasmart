@@ -17,8 +17,13 @@ export default defineConfig({
     chunkSizeWarningLimit: 1500,
     modulePreload: {
       resolveDependencies: (filename, deps) => {
-        // Exclude heavy export tools and map rendering engines from initial HTML modulepreload
-        return deps.filter((dep) => !dep.includes('vendor-export') && !dep.includes('vendor-maps'));
+        // Exclude heavy export tools, map rendering engines, and optional Firebase backup SDK from initial HTML modulepreload
+        return deps.filter(
+          (dep) =>
+            !dep.includes('vendor-export') &&
+            !dep.includes('vendor-maps') &&
+            !dep.includes('vendor-firebase')
+        );
       },
     },
     rollupOptions: {

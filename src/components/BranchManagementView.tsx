@@ -42,6 +42,7 @@ const InteractiveMapPicker = React.lazy(() => import('./InteractiveMapPicker').t
 import { detectClientIp } from '../utils/networkUtils';
 import { ProcessingProgressModal } from './ProcessingProgressModal';
 import { compressImageFile } from '../utils/imageCompressor';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface BranchManagementViewProps {
   branches: Branch[];
@@ -1188,7 +1189,7 @@ export const BranchManagementView: React.FC<BranchManagementViewProps> = ({
             <div className="space-y-3">
               {transferRecords.map((tr) => {
                 const emp = employees.find((e) => e.id === tr.employeeId || e.code === tr.employeeCode);
-                const avatar = tr.employeeAvatar || emp?.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces';
+                const avatar = resolveAvatar(emp?.avatar, tr.employeeAvatar, tr.employeeNameEn || tr.employeeNameKh || 'Staff');
 
                 return (
                   <div
@@ -1203,10 +1204,7 @@ export const BranchManagementView: React.FC<BranchManagementViewProps> = ({
                           alt={tr.employeeNameEn}
                           referrerPolicy="no-referrer"
                           className="w-11 h-11 rounded-xl object-cover border border-slate-200 shadow-sm bg-slate-200"
-                          onError={(e) => {
-                            e.currentTarget.onerror = null;
-                            e.currentTarget.src = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces';
-                          }}
+                          onError={(e) => handleAvatarError(e, tr.employeeNameEn || tr.employeeNameKh || 'Staff')}
                         />
                         <div>
                           <div className="flex items-center space-x-2">

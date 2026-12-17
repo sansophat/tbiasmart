@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   User, 
   Camera, 
@@ -24,6 +24,7 @@ import {
 import { AuthUser, Employee, Branch, Language } from '../types';
 import { compressImageFile } from '../utils/imageCompressor';
 import { ProcessingProgressModal, ProcessingState } from './ProcessingProgressModal';
+import { resolveAvatar, handleAvatarError, isRealCustomAvatar } from '../utils/avatarUtils';
 
 interface ProfileSettingsViewProps {
   currentUser: AuthUser;
@@ -32,17 +33,6 @@ interface ProfileSettingsViewProps {
   onUpdateUserProfile: (updatedUser: AuthUser, updatedEmp?: Employee) => void;
   lang: Language;
 }
-
-const AVATAR_PRESETS = [
-  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=300&auto=format&fit=crop&q=80',
-  'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=300&auto=format&fit=crop&q=80',
-];
 
 export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   currentUser,
@@ -70,7 +60,14 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
   );
 
   // Form states
-  const [avatar, setAvatar] = useState<string>(currentUser.avatar || AVATAR_PRESETS[0]);
+  const [avatar, setAvatar] = useState<string>(() => currentEmp?.avatar || currentUser.avatar || '');
+
+  useEffect(() => {
+    const incoming = currentEmp?.avatar || currentUser.avatar || '';
+    if (isRealCustomAvatar(incoming) && incoming !== avatar) {
+      setAvatar(incoming);
+    }
+  }, [currentEmp?.avatar, currentUser.avatar]);
   const [nameKh, setNameKh] = useState<string>(currentUser.nameKh || currentEmp?.nameKh || '');
   const [nameEn, setNameEn] = useState<string>(currentUser.nameEn || currentEmp?.nameEn || '');
   const [phone, setPhone] = useState<string>(currentUser.phone || currentEmp?.phone || '');
@@ -119,7 +116,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
       });
 
       try {
-        const compressed = await compressImageFile(file, 320, 320, 0.85);
+        const compressed = await compressImageFile(file, { maxDimension: 220, quality: 0.72 });
         setProcessingState((prev) => ({
           ...prev,
           progress: 85,
@@ -281,8 +278,9 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
         <div className="flex items-center space-x-4">
           <div className="relative group">
             <img
-              src={avatar}
+              src={resolveAvatar(avatar, currentEmp?.avatar, nameEn || nameKh || 'Staff')}
               alt={nameEn}
+              onError={(e) => handleAvatarError(e, nameEn || nameKh || 'Staff')}
               className="w-18 h-18 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-indigo-500 shadow-md"
             />
             <label 
@@ -346,45 +344,30 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
       <form onSubmit={handleSaveProfile} className="space-y-6">
         {/* 1. Avatar Selection Section (Editable for all users) */}
         <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
-                <ImageIcon className="w-4 h-4 text-indigo-600" />
-                <span>{lang === 'km' ? '១. រូបភាពតំណាង Profile Picture (អាចកែប្រែបាន)' : '1. Profile Photo (Editable)'}</span>
-              </h3>
-              <p className="text-xs text-slate-500 font-medium">
-                {lang === 'km' ? 'ជ្រើសរើសរូប Preset ឬបញ្ចូលរូបថតផ្ទាល់ខ្លួនរបស់អ្នក' : 'Select from preset library or upload your real photo'}
-              </p>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center space-x-3">
+              <img
+                src={resolveAvatar(avatar, currentEmp?.avatar, nameEn || nameKh || 'Staff')}
+                alt={nameEn}
+                onError={(e) => handleAvatarError(e, nameEn || nameKh || 'Staff')}
+                className="w-14 h-14 rounded-2xl object-cover border border-slate-200 shadow-xs shrink-0"
+              />
+              <div>
+                <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
+                  <ImageIcon className="w-4 h-4 text-indigo-600" />
+                  <span>{lang === 'km' ? '១. រូបភាពតំណាង Profile Picture (អាចកែប្រែបាន)' : '1. Profile Photo (Editable)'}</span>
+                </h3>
+                <p className="text-xs text-slate-500 font-medium">
+                  {lang === 'km' ? 'បញ្ចូលរូបថតផ្ទាល់ខ្លួនរបស់អ្នក (JPG, PNG, WebP)' : 'Upload your real profile photo (JPG, PNG, WebP)'}
+                </p>
+              </div>
             </div>
             
-            <label className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200 cursor-pointer transition">
+            <label className="flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200 cursor-pointer transition shrink-0">
               <Upload className="w-3.5 h-3.5" />
               <span>{lang === 'km' ? 'បញ្ចូលរូប (Upload File)' : 'Upload New Photo'}</span>
               <input type="file" accept="image/*" onChange={handleFileUpload} className="hidden" />
             </label>
-          </div>
-
-          {/* Avatar Presets Grid */}
-          <div className="grid grid-cols-4 sm:grid-cols-8 gap-3 pt-2">
-            {AVATAR_PRESETS.map((presetUrl, idx) => (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => handleApplyAvatar(presetUrl)}
-                className={`relative rounded-2xl overflow-hidden aspect-square border-2 transition-all group ${
-                  avatar === presetUrl
-                    ? 'border-indigo-600 ring-2 ring-indigo-400 scale-105 shadow-md'
-                    : 'border-slate-200 hover:border-indigo-300'
-                }`}
-              >
-                <img src={presetUrl} alt="Preset Avatar" className="w-full h-full object-cover" />
-                {avatar === presetUrl && (
-                  <div className="absolute inset-0 bg-indigo-600/30 flex items-center justify-center">
-                    <CheckCircle2 className="w-5 h-5 text-white" />
-                  </div>
-                )}
-              </button>
-            ))}
           </div>
         </div>
 

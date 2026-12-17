@@ -133,6 +133,30 @@ export function saveTypographyToStorage(config: KhmerTypographyConfig): void {
   }
 }
 
+const PRELOADED_FONTS = new Set(['Kantumruy Pro', 'Battambang', 'Inter']);
+const ON_DEMAND_FONT_PARAMS: Record<string, string> = {
+  'Hanuman': 'Hanuman:wght@400;700',
+  'Koh Santepheap': 'Koh+Santepheap:wght@400;700',
+  'Koulen': 'Koulen',
+  'Moul': 'Moul',
+  'Noto Sans Khmer': 'Noto+Sans+Khmer:wght@400;500;600;700',
+  'Roboto': 'Roboto:wght@400;500;700',
+  'Siemreap': 'Siemreap',
+};
+
+function ensureGoogleFontLoaded(fontName: string): void {
+  if (typeof document === 'undefined' || !fontName || PRELOADED_FONTS.has(fontName)) return;
+  const param = ON_DEMAND_FONT_PARAMS[fontName];
+  if (!param) return;
+  const linkId = `kh-font-${fontName.toLowerCase().replace(/\s+/g, '-')}`;
+  if (document.getElementById(linkId)) return;
+  const link = document.createElement('link');
+  link.id = linkId;
+  link.rel = 'stylesheet';
+  link.href = `https://fonts.googleapis.com/css2?family=${param}&display=swap`;
+  document.head.appendChild(link);
+}
+
 /**
  * Applies the typography configuration to the DOM by setting CSS variables on :root
  * and updating HTML classes.
@@ -148,6 +172,8 @@ export function applyKhmerTypography(config?: KhmerTypographyConfig | null, lang
   const scale = (currentConfig.fontSizeScale || 112) / 100;
   const bodyFont = currentConfig.fontFamily || 'Kantumruy Pro';
   const headingFont = currentConfig.headingFontFamily || 'Battambang';
+  ensureGoogleFontLoaded(bodyFont);
+  ensureGoogleFontLoaded(headingFont);
   const weight = currentConfig.fontWeight || '500';
   const lineHeight = currentConfig.lineHeight || 1.7;
   const letterSpacing = currentConfig.letterSpacing || '0.012em';

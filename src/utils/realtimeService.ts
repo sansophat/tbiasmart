@@ -74,6 +74,16 @@ class RealtimeSyncManager {
   public connect() {
     if (typeof window === 'undefined') return;
 
+    // On serverless hosting (e.g. Vercel) where custom /ws WebSockets do not exist,
+    // or after 2 consecutive failures on non-localhost HTTPS, skip WS to conserve mobile CPU/battery
+    const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (
+      window.location.hostname.includes('vercel.app') ||
+      (this.reconnectAttempts >= 2 && window.location.protocol === 'https:' && !isLocalhost)
+    ) {
+      return;
+    }
+
     if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
       return;
     }

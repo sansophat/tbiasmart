@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { Language } from '../types';
 import { compressImageFile } from '../utils/imageCompressor';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface EmployeeImageUploaderProps {
   currentAvatar: string;
@@ -20,56 +21,12 @@ interface EmployeeImageUploaderProps {
   lang: Language;
 }
 
-// Curated high quality staff portrait avatar presets
-const PRESET_AVATARS = [
-  {
-    id: 'p1',
-    label: 'Male Manager',
-    url: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p2',
-    label: 'Female Staff 1',
-    url: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p3',
-    label: 'Male Staff 1',
-    url: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p4',
-    label: 'Female Staff 2',
-    url: 'https://images.unsplash.com/photo-1580489944761-15a19d654956?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p5',
-    label: 'Male Staff 2',
-    url: 'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p6',
-    label: 'Female Staff 3',
-    url: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p7',
-    label: 'Male Barista / Bartender',
-    url: 'https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?w=300&auto=format&fit=crop&q=80',
-  },
-  {
-    id: 'p8',
-    label: 'Female Reception / Cashier',
-    url: 'https://images.unsplash.com/photo-1567532939604-b6b5b0db2604?w=300&auto=format&fit=crop&q=80',
-  },
-];
-
 export const EmployeeImageUploader: React.FC<EmployeeImageUploaderProps> = ({
   currentAvatar,
   onAvatarChange,
   lang,
 }) => {
-  const [activeTab, setActiveTab] = useState<'upload' | 'camera' | 'presets' | 'url'>('upload');
+  const [activeTab, setActiveTab] = useState<'upload' | 'camera' | 'url'>('upload');
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [urlInput, setUrlInput] = useState<string>('');
   const [cameraActive, setCameraActive] = useState<boolean>(false);
@@ -89,7 +46,7 @@ export const EmployeeImageUploader: React.FC<EmployeeImageUploaderProps> = ({
 
     setIsProcessing(true);
     try {
-      const compressed = await compressImageFile(file, { maxDimension: 320, quality: 0.82 });
+      const compressed = await compressImageFile(file, { maxDimension: 220, quality: 0.72 });
       onAvatarChange(compressed);
     } catch (err) {
       console.error('Image compression error:', err);
@@ -169,16 +126,16 @@ export const EmployeeImageUploader: React.FC<EmployeeImageUploaderProps> = ({
     if (!videoRef.current) return;
     const video = videoRef.current;
     const canvas = document.createElement('canvas');
-    canvas.width = 320;
-    canvas.height = 320;
+    canvas.width = 220;
+    canvas.height = 220;
     const ctx = canvas.getContext('2d');
     if (ctx) {
       // Crop center square
       const minDim = Math.min(video.videoWidth, video.videoHeight);
       const startX = (video.videoWidth - minDim) / 2;
       const startY = (video.videoHeight - minDim) / 2;
-      ctx.drawImage(video, startX, startY, minDim, minDim, 0, 0, 320, 320);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      ctx.drawImage(video, startX, startY, minDim, minDim, 0, 0, 220, 220);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
       onAvatarChange(dataUrl);
       stopCamera();
     }
@@ -207,17 +164,12 @@ export const EmployeeImageUploader: React.FC<EmployeeImageUploaderProps> = ({
       {/* Current Preview Card */}
       <div className="flex items-center space-x-3 p-3 bg-slate-50 rounded-2xl border border-slate-200">
         <div className="relative">
-          {currentAvatar ? (
-            <img
-              src={currentAvatar}
-              alt="Employee Avatar Preview"
-              className="w-16 h-16 rounded-xl object-cover border-2 border-indigo-500 shadow-sm"
-            />
-          ) : (
-            <div className="w-16 h-16 rounded-xl bg-slate-200 border-2 border-slate-300 flex items-center justify-center text-slate-400">
-              <User className="w-8 h-8" />
-            </div>
-          )}
+          <img
+            src={resolveAvatar(currentAvatar, null, 'Staff')}
+            alt="Employee Avatar Preview"
+            onError={(e) => handleAvatarError(e, 'Staff')}
+            className="w-16 h-16 rounded-xl object-cover border-2 border-indigo-500 shadow-sm"
+          />
           {isProcessing && (
             <div className="absolute inset-0 bg-black/40 rounded-xl flex items-center justify-center">
               <RotateCw className="w-5 h-5 text-white animate-spin" />
@@ -266,19 +218,6 @@ export const EmployeeImageUploader: React.FC<EmployeeImageUploaderProps> = ({
         >
           <Camera className="w-3.5 h-3.5" />
           <span>{lang === 'km' ? 'ថតរូប (Camera)' : 'Take Photo'}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('presets')}
-          className={`flex-1 py-1.5 px-2 rounded-lg flex items-center justify-center space-x-1 transition ${
-            activeTab === 'presets'
-              ? 'bg-white text-indigo-700 shadow-sm'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Sparkles className="w-3.5 h-3.5" />
-          <span>{lang === 'km' ? 'គំរូរូប (Presets)' : 'Presets'}</span>
         </button>
 
         <button
@@ -384,48 +323,7 @@ export const EmployeeImageUploader: React.FC<EmployeeImageUploaderProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Preset Curated Avatars */}
-      {activeTab === 'presets' && (
-        <div className="space-y-2">
-          <p className="text-[11px] text-slate-500 font-medium">
-            {lang === 'km'
-              ? 'ជ្រើសរើសរូបតំណាងគំរូសម្រាប់បុគ្គលិក:'
-              : 'Choose a portrait preset:'}
-          </p>
-          <div className="grid grid-cols-4 gap-2">
-            {PRESET_AVATARS.map((preset) => {
-              const isSelected = currentAvatar === preset.url;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => onAvatarChange(preset.url)}
-                  className={`relative rounded-xl overflow-hidden border-2 transition group ${
-                    isSelected
-                      ? 'border-indigo-600 ring-2 ring-indigo-300'
-                      : 'border-slate-200 hover:border-slate-400'
-                  }`}
-                >
-                  <img
-                    src={preset.url}
-                    alt={preset.label}
-                    className="w-full aspect-square object-cover group-hover:scale-105 transition duration-200"
-                  />
-                  {isSelected && (
-                    <div className="absolute inset-0 bg-indigo-600/30 flex items-center justify-center">
-                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow-md">
-                        <Check className="w-3 h-3 stroke-[3]" />
-                      </div>
-                    </div>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: Web Image URL Input */}
+      {/* TAB 3: Web Image URL Input */}
       {activeTab === 'url' && (
         <div className="flex space-x-2">
           <input

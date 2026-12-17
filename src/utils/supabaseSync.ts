@@ -13,6 +13,7 @@ import {
   Shift,
 } from '../types';
 import { ActionAlertItem } from '../components/RealtimeActionAlertCenter';
+import { compactAttendanceRecordForCloud, compactAlertForCloud } from './tursoSync';
 
 export const SUPABASE_URL = 'https://zurvopjghgeaadjojrwc.supabase.co';
 export const SUPABASE_ANON_KEY =
@@ -86,12 +87,12 @@ export async function fetchInitialSupabaseData(): Promise<SupabaseSystemData | n
         { data: null, error: null }
       ),
       withTimeout(
-        supabase.from('attendance_records').select('record').order('created_at', { ascending: false }).limit(200) as unknown as Promise<{ data: any; error: any }>,
+        supabase.from('attendance_records').select('record').order('created_at', { ascending: false }).limit(60) as unknown as Promise<{ data: any; error: any }>,
         3500,
         { data: null, error: null }
       ),
       withTimeout(
-        supabase.from('staff_alerts').select('alert').order('created_at', { ascending: false }).limit(50) as unknown as Promise<{ data: any; error: any }>,
+        supabase.from('staff_alerts').select('alert').order('created_at', { ascending: false }).limit(25) as unknown as Promise<{ data: any; error: any }>,
         3500,
         { data: null, error: null }
       ),
@@ -131,14 +132,16 @@ export async function saveAttendancePunchToSupabase(record: AttendanceRecord): P
   try {
     if (!record || !record.id) return false;
 
-    // 1. Broadcast immediately over Realtime channel (always active and instantaneous)
-    broadcastSupabaseEvent('PUNCH_ATTENDANCE', { record });
+    const compactRec = compactAttendanceRecordForCloud(record);
 
-    // 2. Persist to Postgres in background with strict 3.5s timeout
+    // 1. Broadcast compact record immediately over Realtime channel
+    broadcastSupabaseEvent('PUNCH_ATTENDANCE', { record: compactRec });
+
+    // 2. Persist compact record to Postgres in background with strict 3.5s timeout
     withTimeout(
       supabase.from('attendance_records').upsert({
         id: record.id,
-        record: record,
+        record: compactRec,
         created_at: record.timestamp ? new Date(record.timestamp).toISOString() : new Date().toISOString(),
       }) as unknown as Promise<any>,
       3500,
@@ -159,14 +162,16 @@ export async function saveStaffAlertToSupabase(alert: ActionAlertItem): Promise<
   try {
     if (!alert || !alert.id) return false;
 
-    // 1. Broadcast immediately over Realtime channel
-    broadcastSupabaseEvent('ACTION_ALERT', { alert });
+    const compactAl = compactAlertForCloud(alert);
 
-    // 2. Persist to Postgres with 3.5s timeout
+    // 1. Broadcast compact alert immediately over Realtime channel
+    broadcastSupabaseEvent('ACTION_ALERT', { alert: compactAl });
+
+    // 2. Persist compact alert to Postgres with 3.5s timeout
     withTimeout(
       supabase.from('staff_alerts').upsert({
         id: alert.id,
-        alert: alert,
+        alert: compactAl,
         created_at: new Date(alert.rawTimestamp || Date.now()).toISOString(),
       }) as unknown as Promise<any>,
       3500,
@@ -309,20 +314,15 @@ export async function saveEmployeeToSupabase(employee: Employee, allEmployees?: 
   try {
     if (!employee || !employee.id) return false;
 
-    // 1. Broadcast immediately over Realtime channel
-    broadcastSupabaseEvent('ADD_EMPLOYEE', employee);
+    // 1. Broadcast ONLY the single updated employee (~10 KB instead of 620 KB batch)
     broadcastSupabaseEvent('UPDATE_EMPLOYEE', employee);
-    if (Array.isArray(allEmployees) && allEmployees.length > 0) {
-      broadcastSupabaseEvent('UPDATE_EMPLOYEES_BATCH', allEmployees);
-    }
 
-    // 2. Update employees collection in background
-    let employeesList = allEmployees;
-    if (Array.isArray(employeesList) && employeesList.length > 0) {
+    // 2. Update employees collection in background only when caller passes full list
+    if (Array.isArray(allEmployees) && allEmployees.length > 0) {
       withTimeout(
         supabase.from('app_state').upsert({
           key: 'employees',
-          value: employeesList,
+          value: allEmployees,
           updated_at: new Date().toISOString(),
         }) as unknown as Promise<any>,
         3500,
@@ -536,7 +536,7 @@ export function startSupabasePollingSync(
     } finally {
       isPolling = false;
     }
-  }, 25000);
+  }, 35000);
 
   return () => {
     isMounted = false;

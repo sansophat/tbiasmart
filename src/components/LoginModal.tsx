@@ -28,6 +28,7 @@ import { AuthUser, Employee, Language, CompanyBranding, UserRole } from '../type
 import { DEFAULT_AUTH_USER } from '../data/authUsers';
 import { INITIAL_BRANDING } from '../data/initialData';
 import { fetchComprehensiveEmployees } from '../utils/attendanceSyncManager';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface LoginModalProps {
   isOpen: boolean;
@@ -706,8 +707,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center space-x-3">
                       <img
-                        src={currentUser.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'}
+                        src={resolveAvatar(currentUser.avatar, null, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                         alt={currentUser.nameEn}
+                        onError={(e) => handleAvatarError(e, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                         className="w-11 h-11 rounded-xl object-cover border border-slate-200 shadow-xs bg-slate-200"
                       />
                       <div>
@@ -799,8 +801,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             <div className="mb-4 p-3 bg-slate-800/70 border border-slate-700 rounded-2xl flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
                 <img
-                  src={currentUser.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=80&auto=format&fit=crop&q=80'}
+                  src={resolveAvatar(currentUser.avatar, null, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                   alt={currentUser.nameEn}
+                  onError={(e) => handleAvatarError(e, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                   className="w-8 h-8 rounded-lg object-cover bg-slate-700"
                 />
                 <div>
@@ -873,8 +876,9 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             <div className="mb-4 p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
                 <img
-                  src={currentUser.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=80&auto=format&fit=crop&q=80'}
+                  src={resolveAvatar(currentUser.avatar, null, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                   alt={currentUser.nameEn}
+                  onError={(e) => handleAvatarError(e, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                   className="w-8 h-8 rounded-lg object-cover bg-slate-200"
                 />
                 <div>

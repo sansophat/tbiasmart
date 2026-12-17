@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { AuthUser, Branch, CompanyBranding, Language, UserGeoLocation } from '../types';
 import { toKhmerNumeral } from '../utils/geoUtils';
+import { resolveAvatar, handleAvatarError } from '../utils/avatarUtils';
 
 interface SidebarProps {
   activeTab: string;
@@ -435,13 +436,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             }`}>
               <div className="flex items-center space-x-2.5 min-w-0">
                 <img
-                  src={currentUser.avatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'}
+                  src={resolveAvatar(currentUser.avatar, null, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                   alt={currentUser.nameKh || currentUser.nameEn || 'User'}
                   referrerPolicy="no-referrer"
-                  onError={(e) => {
-                    e.currentTarget.onerror = null;
-                    e.currentTarget.src = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80';
-                  }}
+                  onError={(e) => handleAvatarError(e, currentUser.nameEn || currentUser.nameKh || 'Staff')}
                   className="w-8 h-8 rounded-xl object-cover border border-slate-600 shrink-0 bg-slate-800"
                 />
                 {!isCollapsed && (

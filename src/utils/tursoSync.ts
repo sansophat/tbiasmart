@@ -30,6 +30,47 @@ export const turso = createClient({
 
 let isInitialized = false;
 
+const APP_STATE_READ_KEYS = [
+  'branchTypes',
+  'alertsClearedAt',
+  'deletedEmployeeIds',
+  'deletedBranchIds',
+  'deletedLeaveIds',
+] as const;
+
+const isBase64OrDemoUrl = (u?: string | null): boolean =>
+  typeof u === 'string' && (u.startsWith('data:image/') || u.includes('images.unsplash.com'));
+
+/**
+ * Strip duplicate selfieUrl (when identical to avatar) and large base64 avatars from punch JSON
+ * so each punch record stays ~1.5 KB instead of ~65 KB. Live avatars are resolved from employees.
+ */
+export function compactAttendanceRecordForCloud(record: AttendanceRecord): AttendanceRecord {
+  if (!record || typeof record !== 'object') return record;
+  const { selfieUrl, employeeAvatar, ...rest } = record;
+  const keepSelfie = selfieUrl && selfieUrl !== employeeAvatar && !selfieUrl.includes('images.unsplash.com')
+    ? selfieUrl
+    : undefined;
+  const compactAvatar = isBase64OrDemoUrl(employeeAvatar) ? '' : (employeeAvatar || '');
+  return {
+    ...rest,
+    employeeAvatar: compactAvatar,
+    ...(keepSelfie ? { selfieUrl: keepSelfie } : {}),
+  };
+}
+
+/**
+ * Strip large base64/demo avatars from alert payloads so staff_alerts stays tiny (<30 KB total).
+ */
+export function compactAlertForCloud(alert: ActionAlertItem): ActionAlertItem {
+  if (!alert || typeof alert !== 'object') return alert;
+  if (!isBase64OrDemoUrl(alert.actorAvatar)) return alert;
+  return {
+    ...alert,
+    actorAvatar: '',
+  };
+}
+
 /**
  * Helper to format timestamp into Cambodia local YYYY-MM-DD date string
  */
@@ -228,14 +269,11 @@ export async function initializeTursoSchema(): Promise<boolean> {
 }
 
 /**
- * Fetch all system data from dedicated Turso SQLite tables (with fallback to app_state)
+ * Fetch all system data from dedicated Turso SQLite tables (skipping DDL roundtrip on warm tables)
  */
 export async function fetchInitialTursoData(): Promise<any | null> {
   if (!TURSO_AUTH_TOKEN) return null;
-  try {
-    await initializeTursoSchema();
-    const result: any = {};
-
+  const runQueries = async () => {
     const [
       empRows,
       branchRows,
@@ -250,21 +288,68 @@ export async function fetchInitialTursoData(): Promise<any | null> {
       settingsRows,
       stateRows,
     ] = await Promise.all([
-      turso.execute('SELECT record FROM employees ORDER BY code ASC').catch(() => ({ rows: [] })),
+      turso.execute('SELECT record FROM employees ORDER BY code ASC'),
       turso.execute('SELECT record FROM branches ORDER BY id ASC').catch(() => ({ rows: [] })),
       turso.execute('SELECT record FROM shifts ORDER BY id ASC').catch(() => ({ rows: [] })),
-      turso.execute('SELECT record FROM attendance_records ORDER BY created_at DESC LIMIT 80').catch(() => ({ rows: [] })),
+      turso.execute('SELECT record FROM attendance_records ORDER BY created_at DESC LIMIT 60').catch(() => ({ rows: [] })),
       turso.execute('SELECT request FROM leave_requests ORDER BY created_at DESC LIMIT 100').catch(() => ({ rows: [] })),
       turso.execute('SELECT record FROM transfer_records ORDER BY created_at DESC LIMIT 50').catch(() => ({ rows: [] })),
-      turso.execute('SELECT alert FROM staff_alerts ORDER BY created_at DESC LIMIT 50').catch(() => ({ rows: [] })),
-      turso.execute('SELECT record FROM audit_logs ORDER BY created_at DESC LIMIT 50').catch(() => ({ rows: [] })),
+      turso.execute('SELECT alert FROM staff_alerts ORDER BY created_at DESC LIMIT 30').catch(() => ({ rows: [] })),
+      turso.execute('SELECT record FROM audit_logs ORDER BY created_at DESC LIMIT 30').catch(() => ({ rows: [] })),
       turso.execute('SELECT record FROM role_permissions').catch(() => ({ rows: [] })),
       turso.execute('SELECT record FROM company_branding LIMIT 1').catch(() => ({ rows: [] })),
       turso.execute('SELECT id, record FROM system_settings').catch(() => ({ rows: [] })),
-      turso.execute('SELECT key, value FROM app_state').catch(() => ({ rows: [] })),
+      turso.execute(
+        `SELECT key, value FROM app_state WHERE key IN ('branchTypes', 'alertsClearedAt', 'deletedEmployeeIds', 'deletedBranchIds', 'deletedLeaveIds')`
+      ).catch(() => ({ rows: [] })),
     ]);
+    return {
+      empRows,
+      branchRows,
+      shiftRows,
+      punchRows,
+      leaveRows,
+      transferRows,
+      alertRows,
+      auditRows,
+      roleRows,
+      brandingRows,
+      settingsRows,
+      stateRows,
+    };
+  };
 
-    // 1. Load baseline from app_state first
+  try {
+    let queried;
+    try {
+      queried = await runQueries();
+    } catch (firstErr: any) {
+      if (String(firstErr?.message || '').toLowerCase().includes('no such table')) {
+        await initializeTursoSchema();
+        queried = await runQueries();
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const {
+      empRows,
+      branchRows,
+      shiftRows,
+      punchRows,
+      leaveRows,
+      transferRows,
+      alertRows,
+      auditRows,
+      roleRows,
+      brandingRows,
+      settingsRows,
+      stateRows,
+    } = queried;
+
+    const result: any = {};
+
+    // 1. Load lightweight metadata keys from app_state
     if (stateRows?.rows) {
       stateRows.rows.forEach((row: any) => {
         try {
@@ -275,7 +360,11 @@ export async function fetchInitialTursoData(): Promise<any | null> {
       });
     }
 
-    // 2. Override / merge with structured tables
+    const deletedEmpSet = new Set<string>(Array.isArray(result.deletedEmployeeIds) ? result.deletedEmployeeIds : []);
+    const deletedBranchSet = new Set<string>(Array.isArray(result.deletedBranchIds) ? result.deletedBranchIds : []);
+    const deletedLeaveSet = new Set<string>(Array.isArray(result.deletedLeaveIds) ? result.deletedLeaveIds : []);
+
+    // 2. Parse structured tables
     const parseRecords = (rows: any[], colName: string = 'record') =>
       (rows || [])
         .map((r: any) => {
@@ -287,10 +376,10 @@ export async function fetchInitialTursoData(): Promise<any | null> {
         })
         .filter(Boolean);
 
-    const parsedEmps = parseRecords(empRows?.rows);
+    const parsedEmps = parseRecords(empRows?.rows).filter((e: any) => e?.id && !deletedEmpSet.has(e.id));
     if (parsedEmps.length > 0) result.employees = parsedEmps;
 
-    const parsedBranches = parseRecords(branchRows?.rows);
+    const parsedBranches = parseRecords(branchRows?.rows).filter((b: any) => b?.id && !deletedBranchSet.has(b.id));
     if (parsedBranches.length > 0) result.branches = parsedBranches;
 
     const parsedShifts = parseRecords(shiftRows?.rows);
@@ -299,7 +388,7 @@ export async function fetchInitialTursoData(): Promise<any | null> {
     const parsedPunches = parseRecords(punchRows?.rows).filter((r: any) => r && r.id && r.timestamp);
     if (parsedPunches.length > 0) result.attendanceRecords = parsedPunches;
 
-    const parsedLeaves = parseRecords(leaveRows?.rows, 'request');
+    const parsedLeaves = parseRecords(leaveRows?.rows, 'request').filter((l: any) => l?.id && !deletedLeaveSet.has(l.id));
     if (parsedLeaves.length > 0) result.leaveRequests = parsedLeaves;
 
     const parsedTransfers = parseRecords(transferRows?.rows);
@@ -335,14 +424,83 @@ export async function fetchInitialTursoData(): Promise<any | null> {
 }
 
 /**
+ * Ultra-lightweight incremental update fetch for polling and tab-focus reconciliation (~15-25 KB).
+ */
+export async function fetchRecentTursoUpdates(includeEmployees: boolean = false): Promise<any | null> {
+  if (!TURSO_AUTH_TOKEN) return null;
+  try {
+    const [punchRows, alertRows, stateRows, empRows] = await Promise.all([
+      turso.execute('SELECT record FROM attendance_records ORDER BY created_at DESC LIMIT 30').catch(() => ({ rows: [] })),
+      turso.execute('SELECT alert FROM staff_alerts ORDER BY created_at DESC LIMIT 20').catch(() => ({ rows: [] })),
+      turso
+        .execute(
+          `SELECT key, value FROM app_state WHERE key IN ('alertsClearedAt', 'deletedEmployeeIds', 'deletedBranchIds', 'deletedLeaveIds')`
+        )
+        .catch(() => ({ rows: [] })),
+      includeEmployees
+        ? turso.execute('SELECT record FROM employees ORDER BY code ASC').catch(() => ({ rows: [] }))
+        : Promise.resolve({ rows: [] }),
+    ]);
+
+    const result: any = {};
+    if (stateRows?.rows) {
+      stateRows.rows.forEach((row: any) => {
+        try {
+          result[String(row.key)] = JSON.parse(String(row.value));
+        } catch (_) {}
+      });
+    }
+
+    const parseRecords = (rows: any[], colName: string = 'record') =>
+      (rows || [])
+        .map((r: any) => {
+          try {
+            return JSON.parse(String(r[colName]));
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+
+    result.attendanceRecords = parseRecords(punchRows?.rows).filter((r: any) => r && r.id && r.timestamp);
+    result.staffAlerts = parseRecords(alertRows?.rows, 'alert');
+
+    if (includeEmployees && empRows?.rows) {
+      const deletedEmpSet = new Set<string>(Array.isArray(result.deletedEmployeeIds) ? result.deletedEmployeeIds : []);
+      const emps = parseRecords(empRows.rows).filter((e: any) => e?.id && !deletedEmpSet.has(e.id));
+      if (emps.length > 0) result.employees = emps;
+    }
+
+    return result;
+  } catch (err) {
+    console.warn('[Turso] Fetch recent updates error:', err);
+    return null;
+  }
+}
+
+/**
  * Fetch canonical employees from Turso `employees` table (with fallback to `app_state`)
  */
 export async function fetchTursoEmployees(): Promise<Employee[]> {
   if (!TURSO_AUTH_TOKEN) return [];
   try {
-    await initializeTursoSchema();
-    const tableRes = await turso.execute('SELECT record FROM employees ORDER BY code ASC').catch(() => null);
+    const tableRes = await turso.execute('SELECT record FROM employees ORDER BY code ASC').catch(async (err: any) => {
+      if (String(err?.message || '').toLowerCase().includes('no such table')) {
+        await initializeTursoSchema();
+        return turso.execute('SELECT record FROM employees ORDER BY code ASC').catch(() => null);
+      }
+      return null;
+    });
     if (tableRes?.rows && tableRes.rows.length > 0) {
+      const delRes = await turso.execute({ sql: 'SELECT value FROM app_state WHERE key = ?', args: ['deletedEmployeeIds'] }).catch(() => null);
+      let delSet = new Set<string>();
+      try {
+        if (delRes?.rows?.[0]?.value) {
+          const parsed = JSON.parse(String(delRes.rows[0].value));
+          if (Array.isArray(parsed)) delSet = new Set(parsed);
+        }
+      } catch {}
+
       const list = tableRes.rows
         .map((r: any) => {
           try {
@@ -351,7 +509,7 @@ export async function fetchTursoEmployees(): Promise<Employee[]> {
             return null;
           }
         })
-        .filter(Boolean);
+        .filter((e: any) => e && e.id && !delSet.has(e.id));
       if (list.length > 0) return list;
     }
 
@@ -431,24 +589,20 @@ function buildEmployeeUpsertStmt(emp: Employee, now: string) {
 }
 
 /**
- * Save an employee to Turso `employees` table AND `app_state`
+ * Save a single employee row directly to Turso `employees` table (fast single-row upsert)
  */
-export async function saveEmployeeToTurso(employee: Employee, allEmployees?: Employee[]): Promise<boolean> {
+export async function saveEmployeeToTurso(employee: Employee, _allEmployees?: Employee[]): Promise<boolean> {
   if (!TURSO_AUTH_TOKEN || !employee?.id) return false;
   try {
-    await initializeTursoSchema();
     const now = new Date().toISOString();
-    const stmts: any[] = [buildEmployeeUpsertStmt(employee, now)];
-
-    if (Array.isArray(allEmployees) && allEmployees.length > 0) {
-      stmts.push({
-        sql: `INSERT INTO app_state (key, value, updated_at) 
-              VALUES (?, ?, ?) 
-              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        args: ['employees', JSON.stringify(allEmployees), now],
-      });
-    }
-    await turso.batch(stmts);
+    const stmt = buildEmployeeUpsertStmt(employee, now);
+    await turso.execute(stmt).catch(async (err: any) => {
+      if (String(err?.message || '').toLowerCase().includes('no such table')) {
+        await initializeTursoSchema();
+        return turso.execute(stmt);
+      }
+      throw err;
+    });
     return true;
   } catch (err) {
     console.warn('[Turso] Error saving employee:', err);
@@ -492,11 +646,11 @@ export async function deleteEmployeeFromTurso(employeeId: string, remainingEmplo
 export async function saveAttendancePunchToTurso(record: AttendanceRecord): Promise<boolean> {
   if (!TURSO_AUTH_TOKEN || !record?.id) return false;
   try {
-    await initializeTursoSchema();
     const createdAt = record.timestamp ? new Date(record.timestamp).toISOString() : new Date().toISOString();
     const cambodiaDate = toCambodiaDateStr(record.timestamp || createdAt);
+    const compactRec = compactAttendanceRecordForCloud(record);
 
-    await turso.execute({
+    const stmt = {
       sql: `INSERT INTO attendance_records (
               id, employee_id, employee_code, employee_name_kh, employee_name_en,
               branch_id, branch_name, type, status, timestamp, date,
@@ -534,9 +688,17 @@ export async function saveAttendancePunchToTurso(record: AttendanceRecord): Prom
         Number(record.distanceToBranch || 0),
         record.isWithinGeofence ? 1 : 0,
         record.method || 'qr_mobile',
-        JSON.stringify(record),
+        JSON.stringify(compactRec),
         createdAt,
       ],
+    };
+
+    await turso.execute(stmt).catch(async (err: any) => {
+      if (String(err?.message || '').toLowerCase().includes('no such table')) {
+        await initializeTursoSchema();
+        return turso.execute(stmt);
+      }
+      throw err;
     });
     return true;
   } catch (err) {
@@ -551,9 +713,9 @@ export async function saveAttendancePunchToTurso(record: AttendanceRecord): Prom
 export async function saveStaffAlertToTurso(alert: ActionAlertItem): Promise<boolean> {
   if (!TURSO_AUTH_TOKEN || !alert?.id) return false;
   try {
-    await initializeTursoSchema();
     const now = new Date().toISOString();
-    await turso.execute({
+    const compactAl = compactAlertForCloud(alert);
+    const stmt = {
       sql: `INSERT INTO staff_alerts (
               id, type, title_kh, title_en, employee_name, branch_name, timestamp, alert, created_at
             )
@@ -574,9 +736,16 @@ export async function saveStaffAlertToTurso(alert: ActionAlertItem): Promise<boo
         alert.actorName || (alert as any).employeeNameEn || (alert as any).employeeNameKh || '',
         alert.branchName || '',
         alert.timestamp || now,
-        JSON.stringify(alert),
+        JSON.stringify(compactAl),
         now,
       ],
+    };
+    await turso.execute(stmt).catch(async (err: any) => {
+      if (String(err?.message || '').toLowerCase().includes('no such table')) {
+        await initializeTursoSchema();
+        return turso.execute(stmt);
+      }
+      throw err;
     });
     return true;
   } catch (err) {
@@ -734,13 +903,13 @@ export async function saveLeaveRequestToTurso(req: LeaveRequest): Promise<boolea
 export async function syncStateToTurso(stateData: Record<string, any>): Promise<boolean> {
   if (!TURSO_AUTH_TOKEN) return false;
   try {
-    await initializeTursoSchema();
     const statements: any[] = [];
     const now = new Date().toISOString();
 
-    // 1. Sync to app_state for any provided keys
-    for (const [key, val] of Object.entries(stateData)) {
-      if (val !== undefined && key !== 'attendanceRecords' && key !== 'staffAlerts') {
+    // 1. Only store small metadata keys in app_state (structured tables handle employees/branches/transfers/etc.)
+    for (const key of APP_STATE_READ_KEYS) {
+      const val = stateData[key];
+      if (val !== undefined) {
         statements.push({
           sql: `INSERT INTO app_state (key, value, updated_at)
                 VALUES (?, ?, ?)
@@ -748,6 +917,23 @@ export async function syncStateToTurso(stateData: Record<string, any>): Promise<
           args: [key, JSON.stringify(val), now],
         });
       }
+    }
+
+    // Apply physical deletions for tombstoned items
+    if (Array.isArray(stateData.deletedEmployeeIds) && stateData.deletedEmployeeIds.length > 0) {
+      Array.from(new Set(stateData.deletedEmployeeIds)).forEach((delId) => {
+        if (delId) statements.push({ sql: 'DELETE FROM employees WHERE id = ?', args: [delId] });
+      });
+    }
+    if (Array.isArray(stateData.deletedBranchIds) && stateData.deletedBranchIds.length > 0) {
+      Array.from(new Set(stateData.deletedBranchIds)).forEach((delId) => {
+        if (delId) statements.push({ sql: 'DELETE FROM branches WHERE id = ?', args: [delId] });
+      });
+    }
+    if (Array.isArray(stateData.deletedLeaveIds) && stateData.deletedLeaveIds.length > 0) {
+      Array.from(new Set(stateData.deletedLeaveIds)).forEach((delId) => {
+        if (delId) statements.push({ sql: 'DELETE FROM leave_requests WHERE id = ?', args: [delId] });
+      });
     }
 
     // 2. Sync employees table
@@ -878,10 +1064,11 @@ export async function syncStateToTurso(stateData: Record<string, any>): Promise<
       });
     }
 
-    // 6. Sync transfer_records table
+    // 6. Sync transfer_records table (compact avatars so transfers remain lightweight)
     if (Array.isArray(stateData.transferRecords)) {
       stateData.transferRecords.forEach((tr: BranchTransferRecord) => {
         if (tr && tr.id) {
+          const compactTr = isBase64OrDemoUrl(tr.employeeAvatar) ? { ...tr, employeeAvatar: '' } : tr;
           statements.push({
             sql: `INSERT INTO transfer_records (
               id, employee_id, employee_code, employee_name_kh, employee_name_en,
@@ -906,7 +1093,7 @@ export async function syncStateToTurso(stateData: Record<string, any>): Promise<
               tr.toBranchNameEn || tr.toBranchNameKh || '',
               tr.effectiveDate || tr.transferDate || '',
               tr.reason || '',
-              JSON.stringify(tr),
+              JSON.stringify(compactTr),
               now,
             ],
           });
@@ -1028,7 +1215,13 @@ export async function syncStateToTurso(stateData: Record<string, any>): Promise<
     }
 
     if (statements.length > 0) {
-      await turso.batch(statements);
+      await turso.batch(statements).catch(async (err: any) => {
+        if (String(err?.message || '').toLowerCase().includes('no such table')) {
+          await initializeTursoSchema();
+          return turso.batch(statements);
+        }
+        throw err;
+      });
     }
     return true;
   } catch (err) {
